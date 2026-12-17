@@ -320,6 +320,9 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_LBUTTONUP => {
             ReleaseCapture();
+            // A toolbar button changes the tool but does not start a selection;
+            // do not let its mouse-up be interpreted as a zero-sized capture.
+            if sel().is_none() { return 0; }
             finish(hw);
             0
         }
