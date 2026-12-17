@@ -25,8 +25,43 @@ struct St {
     dim: HBITMAP,
     w: i32,
     h: i32,
+    tool: Tool,
+    hover: Option<Tool>,
     from: Option<(i32, i32)>,
     to: (i32, i32),
+    path: Vec<(i32, i32)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Rect,
+    Free,
+    Window,
+    Full,
+}
+
+const TOOL_W: i32 = 48;
+const TOOL_H: i32 = 38;
+const TOOL_GAP: i32 = 4;
+const TOOL_PAD: i32 = 8;
+
+fn toolbar_rect(w: i32) -> RECT {
+    let width = TOOL_PAD * 2 + TOOL_W * 4 + TOOL_GAP * 3;
+    RECT { left: (w - width) / 2, top: 18, right: (w + width) / 2, bottom: 18 + TOOL_H + TOOL_PAD * 2 }
+}
+
+fn tool_rect(w: i32, tool: Tool) -> RECT {
+    let bar = toolbar_rect(w);
+    let i = match tool { Tool::Rect => 0, Tool::Free => 1, Tool::Window => 2, Tool::Full => 3 };
+    let left = bar.left + TOOL_PAD + i * (TOOL_W + TOOL_GAP);
+    RECT { left, top: bar.top + TOOL_PAD, right: left + TOOL_W, bottom: bar.top + TOOL_PAD + TOOL_H }
+}
+
+fn tool_at(w: i32, x: i32, y: i32) -> Option<Tool> {
+    [Tool::Rect, Tool::Free, Tool::Window, Tool::Full].into_iter().find(|&t| {
+        let r = tool_rect(w, t);
+        x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    })
 }
 
 thread_local! {
@@ -75,7 +110,7 @@ unsafe fn run() {
     }
     DeleteObject(black);
     ReleaseDC(null_mut(), scr);
-    ST.set(Some(St { orig, dim, w, h, from: None, to: (0, 0) }));
+    ST.set(Some(St { orig, dim, w, h, tool: Tool::Rect, hover: None, from: None, to: (0, 0), path: Vec::new() }));
 
     let (cls, hi) = (super::wide("WinRustClip"), GetModuleHandleW(null()));
     let mut wc: WNDCLASSW = std::mem::zeroed();
@@ -119,6 +154,32 @@ unsafe fn paint(hw: HWND) {
         }
         FrameRect(hdc, &RECT { left: r.left - 1, top: r.top - 1, right: r.right + 1, bottom: r.bottom + 1 }, GetStockObject(WHITE_BRUSH) as HBRUSH);
     }
+    // The toolbar is drawn into the same already-dimmed surface: no child windows,
+    // timers, compositor effects or extra processes are needed while the clipper is idle.
+    if let Some((tool, hover, width)) = ST.with_borrow(|s| s.as_ref().map(|s| (s.tool, s.hover, s.w))) {
+        let bar = toolbar_rect(width);
+        let shadow = CreateSolidBrush(rgb(0, 0, 0));
+        let old_shadow = SelectObject(hdc, shadow);
+        RoundRect(hdc, bar.left + 2, bar.top + 2, bar.right + 2, bar.bottom + 2, 12, 12);
+        SelectObject(hdc, old_shadow);
+        DeleteObject(shadow);
+        let panel = CreateSolidBrush(rgb(32, 32, 32));
+        let old_brush = SelectObject(hdc, panel);
+        RoundRect(hdc, bar.left, bar.top, bar.right, bar.bottom, 12, 12);
+        SelectObject(hdc, old_brush);
+        DeleteObject(panel);
+        for t in [Tool::Rect, Tool::Free, Tool::Window, Tool::Full] {
+            let r = tool_rect(width, t);
+            let selected = t == tool;
+            let hovered = hover == Some(t);
+            let brush = CreateSolidBrush(if selected { rgb(70, 70, 70) } else if hovered { rgb(55, 55, 55) } else { rgb(32, 32, 32) });
+            let old = SelectObject(hdc, brush);
+            RoundRect(hdc, r.left, r.top, r.right, r.bottom, 8, 8);
+            SelectObject(hdc, old);
+            DeleteObject(brush);
+            draw_icon(hdc, r, t, rgb(245, 245, 245));
+        }
+    }
     SelectObject(mem, old);
     DeleteDC(mem);
     BitBlt(wdc, p.left, p.top, p.right - p.left, p.bottom - p.top, hdc, p.left, p.top, SRCCOPY);
@@ -126,6 +187,42 @@ unsafe fn paint(hw: HWND) {
     DeleteObject(back);
     DeleteDC(hdc);
     EndPaint(hw, &ps);
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    r as u32 | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+unsafe fn draw_icon(hdc: HDC, r: RECT, tool: Tool, color: COLORREF) {
+    let pen = CreatePen(PS_SOLID, 2, color);
+    let old = SelectObject(hdc, pen);
+    let cx = (r.left + r.right) / 2;
+    let cy = (r.top + r.bottom) / 2;
+    match tool {
+        Tool::Rect => {
+            Rectangle(hdc, cx - 9, cy - 7, cx + 9, cy + 7);
+        }
+        Tool::Free => {
+            MoveToEx(hdc, cx - 10, cy + 5, null_mut());
+            LineTo(hdc, cx - 5, cy - 6);
+            LineTo(hdc, cx + 2, cy + 5);
+            LineTo(hdc, cx + 10, cy - 5);
+        }
+        Tool::Window => {
+            Rectangle(hdc, cx - 9, cy - 6, cx + 8, cy + 8);
+            MoveToEx(hdc, cx - 5, cy - 9, null_mut());
+            LineTo(hdc, cx + 11, cy - 9);
+            LineTo(hdc, cx + 11, cy + 5);
+        }
+        Tool::Full => {
+            MoveToEx(hdc, cx - 10, cy - 4, null_mut()); LineTo(hdc, cx - 10, cy - 10); LineTo(hdc, cx - 4, cy - 10);
+            MoveToEx(hdc, cx + 4, cy - 10, null_mut()); LineTo(hdc, cx + 10, cy - 10); LineTo(hdc, cx + 10, cy - 4);
+            MoveToEx(hdc, cx - 10, cy + 4, null_mut()); LineTo(hdc, cx - 10, cy + 10); LineTo(hdc, cx - 4, cy + 10);
+            MoveToEx(hdc, cx + 4, cy + 10, null_mut()); LineTo(hdc, cx + 10, cy + 10); LineTo(hdc, cx + 10, cy + 4);
+        }
+    }
+    SelectObject(hdc, old);
+    DeleteObject(pen);
 }
 
 /// Repaint what the selection covered before and covers now.
@@ -182,25 +279,43 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_LBUTTONDOWN => {
+            if let Some(tool) = ST.with_borrow(|s| s.as_ref().and_then(|s| tool_at(s.w, pt.0, pt.1))) {
+                if tool == Tool::Full {
+                    ST.with_borrow_mut(|s| if let Some(s) = s { s.from = Some((0, 0)); s.to = (s.w, s.h); });
+                    finish(hw);
+                } else {
+                    ST.with_borrow_mut(|s| if let Some(s) = s { s.tool = tool; s.from = None; s.path.clear(); });
+                    InvalidateRect(hw, null(), 0);
+                }
+                return 0;
+            }
             ST.with_borrow_mut(|s| {
                 if let Some(s) = s {
                     s.from = Some(pt);
                     s.to = pt;
+                    s.path.clear();
+                    s.path.push(pt);
                 }
             });
             SetCapture(hw);
             0
         }
         WM_MOUSEMOVE => {
+            let toolbar_hover = ST.with_borrow(|s| s.as_ref().and_then(|s| tool_at(s.w, pt.0, pt.1)));
+            let hover_changed = ST.with_borrow_mut(|s| s.as_mut().is_some_and(|s| {
+                if s.hover != toolbar_hover { s.hover = toolbar_hover; true } else { false }
+            }));
             if wp & 1 != 0 && sel().is_some() { // MK_LBUTTON
                 let before = sel();
                 ST.with_borrow_mut(|s| {
                     if let Some(s) = s {
                         s.to = (pt.0.clamp(0, s.w), pt.1.clamp(0, s.h));
+                        if s.tool == Tool::Free { s.path.push(s.to); }
                     }
                 });
                 dirty(hw, before);
             }
+            if hover_changed { InvalidateRect(hw, null(), 0); }
             0
         }
         WM_LBUTTONUP => {
