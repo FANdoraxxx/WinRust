@@ -339,6 +339,10 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     BG.set((dc, bmp, key));
     // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in
     let lit = mix(pal().bg, pal().text, 0.045);
+    if win10::enabled() {
+        fill(dc, cr, pal().bg, 0);
+        return dc;
+    }
     if vert() {
         fill(dc, cr, pal().bg, 0);
     } else {
@@ -469,9 +473,24 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
+    render_bar(hwnd, wdc, cr, bar_alpha());
+    if BUSY.get() {
+        SetTimer(hwnd, 4, 16, None); // next animation frame
+    } else {
+        KillTimer(hwnd, 4);
+    }
+    let (pct, ac) = BAT.get();
+    if ac && (0..100).contains(&pct) {
+        SetTimer(hwnd, 9, CHARGE_STEP_MS as u32, None);
+    } else {
+        KillTimer(hwnd, 9);
+    }
+    EndPaint(hwnd, &ps);
+}
+
+pub(super) unsafe fn render_bar(hwnd: HWND, wdc: HDC, cr: RECT, alpha: u8) {
     let h = cr.bottom;
     BUSY.set(false);
-    let alpha = bar_alpha();
     let dc = CreateCompatibleDC(wdc);
     let (bmp, bits) = back_buffer(wdc, cr.right, h, alpha < 255);
     let old = SelectObject(dc, bmp);
@@ -490,13 +509,14 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     }
     let l = layout(cr.right);
     let fg = GetForegroundWindow();
-    let (top, bot) = (sc(4), h - sc(4));
+    let ten = win10::enabled();
+    let (top, bot) = if ten { (0, h) } else { (sc(4), h - sc(4)) };
     let mid = (top + bot) / 2;
     let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
     // a button being dragged follows the pointer (drawn last, on top); the others glide to their slots
     let dragging = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| (d.button.clone(), d.cur_x - d.grab)));
     let hot = if dragging.is_some() { -1 } else { HOT.get() };
-    let active_bg = mix(pal().active, pal().accent, 0.12); // the focused app's button: a hint of the accent, not plain grey
+    let active_bg = if ten { pal().active } else { mix(pal().active, pal().accent, 0.12) };
 
     paint_lead(dc, &l, hot, f_glyph, cell);
 
@@ -533,6 +553,10 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
             }
             if i == 0 {
+                if ten {
+                    win10::logo(dc, r, hot == 0);
+                    continue;
+                }
                 // Windows logo in four tiles, lit from the top left; grows a little on hover, squeezes on click
                 let t = ((icon_sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
                 let (g, cx) = (sc(1).max(1), (r.left + r.right) / 2);
@@ -548,6 +572,12 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 None => b.icon,
             };
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
+            if ten && !labeled {
+                let size = icon_px().min(bw - sc(4)).min(h - sc(4)).max(1);
+                task_icon(dc, ic, x + (bw - size) / 2, mid - size / 2, size, att, &b.wins);
+                win10::underline(dc, r, b.wins.len(), act, hot == i as i32);
+                continue;
+            }
             if labeled {
                 let isz = (icon_px().min(labeled_icon_cap()).min((bot - top - sc(8)).max(sc(12))) as f32 * (1.0 - 0.10 * tp)) as i32;
                 let ix = x + sc(8);
@@ -555,6 +585,10 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let tc = if act || att { pal().text } else if min { mix(pal().dim, pal().text, 0.3) } else { mix(pal().text, pal().dim, 0.15) };
                 text(dc, &b.title, RECT { left: ix + isz + sc(6), top, right: x + bw - sc(8), bottom: bot - sc(2) }, tc, DT_LEFT);
+                if ten {
+                    win10::underline(dc, r, b.wins.len(), act, hot == i as i32);
+                    continue;
+                }
                 let pw = sc(8) + (sc(16) as f32 * ta) as i32;
                 let py = bot - sc(4);
                 let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
@@ -581,7 +615,15 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     });
 
     // a hairline between the app buttons and the tray side
-    fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
+    if ten {
+        let action = cell(l.clock.1, sc(36));
+        glow(dc, NOTICES, hot == NOTICES, action, pal().bg, pal().hover, 0);
+        SelectObject(dc, f_glyph);
+        text(dc, "\u{E91C}", action, pal().text, DT_CENTER);
+        fill(dc, cell(action.right, 1), rgb(138, 138, 138), 0);
+    } else {
+        fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
+    }
 
     // tray apps
     let has_chevron = tray::chevron_shown();
@@ -645,10 +687,10 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
     glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
     let (tm, dt) = clock_texts();
-    SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
+    SelectObject(dc, if ten { f_small } else { f_bold });
+    text(dc, &tm, RECT { left: cb.left, top: cb.top + if ten { sc(3) } else { 0 }, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
-    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom - if ten { sc(3) } else { 0 } }, if ten { pal().text } else { mix(pal().dim, pal().text, 0.35) }, DT_CENTER);
     }
 
     present(hwnd, wdc, dc, bits, &bg, cr, alpha);
@@ -656,17 +698,4 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
-    if BUSY.get() {
-        SetTimer(hwnd, 4, 16, None); // next animation frame
-    } else {
-        KillTimer(hwnd, 4);
-    }
-    // the charging bars move: a repaint per step, only while charging
-    let (pct, ac) = BAT.get();
-    if ac && (0..100).contains(&pct) {
-        SetTimer(hwnd, 9, CHARGE_STEP_MS as u32, None);
-    } else {
-        KillTimer(hwnd, 9);
-    }
-    EndPaint(hwnd, &ps);
 }

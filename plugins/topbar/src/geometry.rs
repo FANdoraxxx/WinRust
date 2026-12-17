@@ -111,6 +111,7 @@ pub(super) unsafe fn bar_y() -> i32 {
 
 /// Screen y of a popup of height `h` next to the bar: above it, or below it when the bar is at the top.
 pub(super) unsafe fn pop_y(h: i32) -> i32 {
+    if win10::enabled() && !vert() { return if at_top() { bar_h() } else { (bar_top() - h).max(0) }; }
     if vert() { GetSystemMetrics(SM_CYSCREEN) - sc(8) - h } else if at_top() { bar_h() + sc(8) } else { bar_top() - sc(8) - h }
 }
 
@@ -131,7 +132,7 @@ pub(super) fn icon_sc(v: i32) -> i32 {
 
 pub(super) fn bar_h() -> i32 {
     let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3]; // small / normal / large
-    if vert() { sc(60 + d) } else { sc(BAR_H + d) }
+    if vert() { sc(60 + d) } else if win10::enabled() { sc(40 + d) } else { sc(BAR_H + d) }
 }
 
 pub(super) fn lang_slot() -> i32 {

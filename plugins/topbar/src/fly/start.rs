@@ -3,6 +3,52 @@
 
 use super::*;
 
+/// NativeShell/catalog.h's pinyin index. Only the background catalog builder
+/// loads the optional system ICU library, never the paint or input threads.
+pub(super) fn index_apps(apps: &mut [AppEntry]) {
+    let han = |c: char| ('\u{3400}'..='\u{9fff}').contains(&c);
+    if apps.iter().any(|a| a.name.chars().any(han)) {
+        unsafe {
+            use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+            let lib = LoadLibraryExW(wide("icu.dll").as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if !lib.is_null() {
+                if let (Some(open), Some(convert), Some(close)) = (
+                    GetProcAddress(lib, c"utrans_openU".as_ptr().cast()),
+                    GetProcAddress(lib, c"utrans_transUChars".as_ptr().cast()),
+                    GetProcAddress(lib, c"utrans_close".as_ptr().cast()),
+                ) {
+                    type Handle = *mut std::ffi::c_void;
+                    type Open = unsafe extern "C" fn(*const u16, i32, i32, *const u16, i32, Handle, *mut i32) -> Handle;
+                    type Convert = unsafe extern "C" fn(Handle, *mut u16, *mut i32, i32, i32, *mut i32, *mut i32);
+                    type Close = unsafe extern "C" fn(Handle);
+                    let open: Open = std::mem::transmute(open);
+                    let convert: Convert = std::mem::transmute(convert);
+                    let close: Close = std::mem::transmute(close);
+                    let mut err = 0;
+                    let tr = open(wide("Han-Latin; Latin-ASCII; Lower").as_ptr(), -1, 0, null(), 0, null_mut(), &mut err);
+                    if !tr.is_null() {
+                        for app in apps.iter_mut().filter(|a| a.name.chars().any(han)) {
+                            let mut buf = [0u16; 1024];
+                            let n = app.name.encode_utf16().count();
+                            if n >= buf.len() { continue; }
+                            for (dst, src) in buf.iter_mut().zip(app.name.encode_utf16()) { *dst = src; }
+                            let (mut len, mut end, mut err) = (n as i32, n as i32, 0);
+                            convert(tr, buf.as_mut_ptr(), &mut len, buf.len() as i32, 0, &mut end, &mut err);
+                            if err > 0 || len <= 0 || len as usize >= buf.len() { continue; }
+                            let words = String::from_utf16_lossy(&buf[..len as usize]);
+                            app.initials = words.split_whitespace().filter_map(|word| word.chars().next()).collect();
+                            app.roman = Some(words.split_whitespace().collect::<String>().into_boxed_str());
+                        }
+                        close(tr);
+                    }
+                }
+                FreeLibrary(lib);
+            }
+        }
+    }
+    apps.sort_unstable_by(|a, b| a.sort_name().cmp(b.sort_name()).then_with(|| a.name.cmp(&b.name)));
+}
+
 /// Start's banner: the mod store lives in the search card (rs-launcher), opened on its "mods" page (hotkey id 3).
 pub(super) unsafe fn open_store() -> bool {
     let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
@@ -62,6 +108,7 @@ pub(super) fn app_rect(w: i32, i: usize) -> RECT {
 
 /// The furthest Start can scroll: whole rows of tiles in the grid.
 pub(super) fn scroll_max() -> usize {
+    if start10::visible() { return start10::last_scroll(); }
     let st = start_step();
     filtered().len().saturating_sub(start_rows()).div_ceil(st) * st
 }
@@ -132,7 +179,7 @@ pub fn load_apps() {
     let mut count = std::collections::BTreeMap::<String, u32>::new();
     v.iter().filter_map(|a| group_of(&a.path_str).map(str::to_string)).for_each(|g| *count.entry(g).or_default() += 1);
     v.extend(count.into_iter().filter(|c| c.1 > 1).map(|(g, _)| { let id = wide(&format!("{GROUP}{g}")); AppEntry::new(g, id, false) }));
-    v.sort_unstable_by(|a, b| a.lower.cmp(&b.lower));
+    if win10::enabled() { index_apps(&mut v); } else { v.sort_unstable_by(|a, b| a.lower.cmp(&b.lower)); }
     // Pre-warm every app icon so opening Start and scrolling down shows icons at once: warming only the first
     // screenful left the rows below it iconless until the worker caught up (a screenshot taken right after
     // scrolling caught blank rows).
@@ -423,6 +470,7 @@ pub(super) fn filtered() -> Vec<usize> {
             .filter(|(_, a)| !a.is_group)
             .filter_map(|(i, a)| {
                 let s = score_pre(&a.lower, &a.initials, &q, q_chars)
+                    .or_else(|| a.roman.as_ref().and_then(|r| score_pre(r, &a.initials, &q, q_chars)))
                     .or_else(|| if same_layout { None } else { score_pre(&a.lower, &a.initials, &fq, fq_chars).map(|s| s + 4) })?;
                 let u = usage_map.get(&a.lower).copied().unwrap_or(0);
                 Some((s, u32::MAX - u, i))

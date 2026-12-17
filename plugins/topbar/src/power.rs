@@ -18,6 +18,7 @@ pub(super) fn power_keys() -> &'static [i32] {
 }
 
 pub(crate) fn power_shown() -> bool {
+    if win10::enabled() { return false; }
     !power_off_marker().exists()
 }
 
@@ -101,6 +102,9 @@ pub(super) unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, 
 
 /// The buttons that share the row with Start and the apps, without the hidden ones (#277).
 pub(super) fn lead_keys() -> &'static [i32] {
+    if win10::enabled() && !vert() && opt(Opt::NoSearch) == 0 && unsafe { GetSystemMetrics(SM_CXSCREEN) } > sc(780) {
+        return if opt(Opt::NoTaskView) == 0 { &[SEARCH, SEARCH, SEARCH, SEARCH, SEARCH, SEARCH, TASKVIEW] } else { &[SEARCH; 6] };
+    }
     if opt(Opt::SearchPill) != 0 && opt(Opt::NoSearch) == 0 && !vert() {
         // the wide search field takes four slots (#228)
         return if opt(Opt::NoTaskView) == 0 { &[SEARCH, SEARCH, SEARCH, SEARCH, TASKVIEW] } else { &[SEARCH; 4] };
@@ -126,7 +130,12 @@ pub(super) unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, c
         let slots = lead_keys().iter().filter(|&&x| x == k).count() as i32;
         if slots > 1 {
             let rc = cell(at, slots * (l.bw + l.gap) - l.gap);
-            glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.7), pal().hover, sc(16));
+            if win10::enabled() {
+                fill(dc, rc, if hot == k { rgb(170, 170, 170) } else { rgb(92, 92, 92) }, 0);
+                fill(dc, RECT { left: rc.left + 1, right: rc.right - 1, top: rc.top + 1, bottom: rc.bottom - 1 }, if hot == k { rgb(61, 61, 61) } else { rgb(51, 51, 51) }, 0);
+            } else {
+                glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.7), pal().hover, sc(16));
+            }
             text(dc, glyph, RECT { right: rc.left + sc(36), ..rc }, pal().dim, DT_CENTER);
             SelectObject(dc, bar_fonts()[0]);
             let at = RECT { left: rc.left + sc(38), right: rc.right - sc(8), ..rc };

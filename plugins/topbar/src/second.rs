@@ -268,12 +268,13 @@ unsafe fn shown(w: HWND) -> Vec<usize> {
 
 unsafe fn geometry(width: i32, n: i32) -> (i32, i32, i32) {
     let tray = TAPPS.with_borrow(|t| t.len().min(8)) as i32 * sc(TRAY_W); // shortcut: room for 8 kept icons before they meet the buttons
-    let (x0, bw) = row(width, n, sc(BTN_GAP), sc(BTN_W), clock_w() + tray, i18n::style::align_left());
+    let (gap, bw) = if crate::win10::enabled() { (0, sc(48)) } else { (sc(BTN_GAP), sc(BTN_W)) };
+    let (x0, bw) = row(width, n, gap, bw, clock_w() + tray, i18n::style::align_left());
     (x0, bw, n)
 }
 
 unsafe fn slots(width: i32, list: &[usize]) -> Vec<(i32, i32)> {
-    let gap = sc(BTN_GAP);
+    let gap = if crate::win10::enabled() { 0 } else { sc(BTN_GAP) };
     if !crate::uncombine() {
         let (x0, bw, _) = geometry(width, list.len() as i32);
         return (0..list.len()).map(|slot| (x0 + slot as i32 * (bw + gap), bw)).collect();
@@ -337,7 +338,8 @@ unsafe fn paint(hwnd: HWND) {
     fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
     let bg = background(bits, cr.right, cr.bottom);
 
-    let (top, bot) = (sc(4), cr.bottom - sc(4));
+    let ten = crate::win10::enabled();
+    let (top, bot) = if ten { (0, cr.bottom) } else { (sc(4), cr.bottom - sc(4)) };
     let mid = (top + bot) / 2;
     let hot = if HOT.get().0 == hwnd { HOT.get().1 } else { NONE };
     let fg = GetForegroundWindow();
@@ -362,6 +364,10 @@ unsafe fn paint(hwnd: HWND) {
                 fill(dc, r, mix(pal().bg, pal().text, 0.05), sc(8));
             }
             if i == 0 {
+                if ten {
+                    crate::win10::logo(dc, r, hot == 0);
+                    continue;
+                }
                 // four tiles, about as large as the app icons
                 let (t, g, cx) = (sc(10), sc(2).max(1), (r.left + r.right) / 2);
                 for (dx, dy) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
@@ -375,6 +381,12 @@ unsafe fn paint(hwnd: HWND) {
                 None => b.icon,
             };
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
+            if ten && !labeled {
+                let size = icon_px().min(bw - sc(4)).min(bot - sc(4)).max(1);
+                task_icon(dc, ic, x + (bw - size) / 2, mid - size / 2, size, att, &b.wins);
+                if !away { crate::win10::underline(dc, r, b.wins.len(), act, hot == i as i32); }
+                continue;
+            }
             if labeled {
                 let isz = icon_px().min(labeled_icon_cap()).min((bot - top - sc(8)).max(sc(12)));
                 let ix = x + sc(8);

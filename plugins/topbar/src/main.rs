@@ -52,6 +52,7 @@ mod wmi;
 mod grouping; // which windows share one taskbar button
 mod discord; // Discord's unread count from its window title
 mod geometry;
+mod win10;
 mod options;
 mod popups;
 mod switcher;
@@ -164,6 +165,7 @@ const POW_R: i32 = -15; // Restart button next to the clock (#173)
 const POW_S: i32 = -16; // Shut down button
 const CPU_METER: i32 = -18;
 const KEYB: i32 = -17; // touch keyboard button, in the same pill (#195)
+const NOTICES: i32 = -19;
 // The right group: the language label, then one pill with the wifi, the volume and (on a laptop) the battery with its
 // percentage. layout() adds these up and paint() draws them at the same offsets, so the group is as wide as it draws.
 const SYS_LANG: i32 = 42; // the language label's slot
@@ -494,6 +496,7 @@ const WINX_KEYS: [&str; 21] = ["b", "f", "o", "v", "y", "m", "w", "k", "g", "i",
 
 unsafe fn click(h: i32, left: bool, mid: bool) {
     match h {
+        SEARCH if left && win10::enabled() => fly::toggle_search(),
         // the wide pill is a search field itself: typing goes into it, the results open over it (#228)
         SEARCH if left && lead_keys().iter().filter(|&&k| k == SEARCH).count() > 1 => {
             fly::toggle(fly::Kind::Start);
@@ -537,6 +540,8 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         LANG => next_lang(BAR.load(Relaxed) as HWND, false),
         WIFI_I => fly::toggle_click(if left { fly::Kind::Quick } else { fly::Kind::Wifi }), // right click: the network list
         VOL_I | BAT_I => fly::toggle_click(fly::Kind::Quick),
+        NOTICES if left && !find_other("Shell_TrayWnd").is_null() && !i18n::win11() => keys(&[VK_LWIN, b'A' as u16]),
+        NOTICES if left => fly::toggle_click(fly::Kind::Cal),
         CLOCK if left => fly::toggle_click(fly::Kind::Cal),
         CLOCK => {
             // right click: like Windows 11, a menu with the date and time and notification settings (#126)
@@ -668,7 +673,8 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         GEAR => l.gear_x + sc(GEAR_X.1 / 2),
         SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         CLOCK => (l.clock.0 + l.clock.1) / 2,
-        SHOWDESK => l.clock.1 + sc(3),
+        NOTICES => l.clock.1 + sc(18),
+        SHOWDESK => l.clock.1 + if win10::enabled() && !vert() { sc(39) } else { sc(3) },
         POW_R | POW_S | KEYB => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
         CPU_METER => l.wid.0 + widgets::meter_width() / 2,
         LANG => l.sys.0 + sc(lang_slot()) / 2,
@@ -966,6 +972,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn main() {
+    #[cfg(feature = "theme-preview")]
+    if std::env::args().nth(1).as_deref() == Some("--render-theme") {
+        return fly::start10::preview::win10_preview();
+    }
     unsafe {
         if std::env::args().any(|a| a == "--restore") {
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));

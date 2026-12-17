@@ -21,9 +21,10 @@ pub enum Style {
     Win7,     // BETA: Aero-like glass blue
     Win11Light,
     Win11Dark,
+    Win10,
 }
 
-pub const ALL: [Style; 10] = [Style::Normal, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7, Style::Win11Light, Style::Win11Dark];
+pub const ALL: [Style; 11] = [Style::Normal, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7, Style::Win11Light, Style::Win11Dark, Style::Win10];
 
 impl Style {
     pub fn name(self) -> &'static str {
@@ -38,6 +39,7 @@ impl Style {
             Style::Win7 => "win7",
             Style::Win11Light => "win11-light",
             Style::Win11Dark => "win11-dark",
+            Style::Win10 => "win10",
         }
     }
     /// Unknown or empty text (no file yet, a hand edit) is the normal style.
@@ -47,7 +49,7 @@ impl Style {
     /// Square corners everywhere.
     // only the terminal keeps the monospace, square look; tiling uses the same sans and rounded shapes as the rest
     pub fn square(self) -> bool {
-        matches!(self, Style::Terminal | Style::Win98)
+        matches!(self, Style::Terminal | Style::Win98 | Style::Win10)
     }
     /// Still unfinished: the menu marks it with a red BETA.
     pub fn beta(self) -> bool {
@@ -196,6 +198,7 @@ static LEFT_AT: AtomicU64 = AtomicU64::new(0);
 /// Start and the pinned apps sit at the bar's left end, like Windows 10. The file says 1 or 0; without it the bar looks like the
 /// Windows it runs on: left on 10, centered on 11. Re-read once a second.
 pub fn align_left() -> bool {
+    if style() == Style::Win10 { return true; }
     if now_ms().saturating_sub(LEFT_AT.load(Relaxed)) > 1000 {
         LEFT.store(left_file().and_then(|f| std::fs::read_to_string(f).ok()).map_or(!crate::win11(), |s| s.trim() == "1") as u8, Relaxed);
         LEFT_AT.store(now_ms(), Relaxed);
@@ -272,6 +275,7 @@ static START_LEFT_AT: AtomicU64 = AtomicU64::new(0);
 
 /// Start (Windows) button sits at the bar's far left end next to the gear, even when app buttons stay centered. Re-read once a second.
 pub fn start_left() -> bool {
+    if style() == Style::Win10 { return false; } // first slot, not a separate floating button
     if now_ms().saturating_sub(START_LEFT_AT.load(Relaxed)) > 1000 {
         START_LEFT.store(start_left_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| s.trim() == "1") as u8, Relaxed);
         START_LEFT_AT.store(now_ms(), Relaxed);
@@ -387,7 +391,7 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 }
 
 /// In the order of `ALL`. Neutral, low-contrast surfaces and one restrained accent (the look of macOS / modern fintech apps).
-pub const PALS: [Pal; 10] = [
+pub const PALS: [Pal; 11] = [
     // normal: graphite with the Apple system blue
     Pal { bg: rgb(22, 22, 24), line: rgb(46, 46, 50), hover: rgb(36, 36, 40), active: rgb(44, 44, 49), accent: rgb(10, 132, 255), text: rgb(245, 245, 247), dim: rgb(142, 142, 147) },
     // terminal: green on black
@@ -408,6 +412,7 @@ pub const PALS: [Pal; 10] = [
     Pal { bg: rgb(243, 243, 243), line: rgb(229, 229, 229), hover: rgb(234, 234, 234), active: rgb(214, 214, 214), accent: rgb(0, 103, 192), text: rgb(26, 26, 26), dim: rgb(97, 97, 97) },
     // Windows 11 dark: charcoal surfaces and the brighter dark-mode system accent
     Pal { bg: rgb(32, 32, 32), line: rgb(59, 59, 59), hover: rgb(42, 42, 42), active: rgb(51, 51, 51), accent: rgb(96, 205, 255), text: rgb(255, 255, 255), dim: rgb(157, 157, 157) },
+    Pal { bg: rgb(28, 28, 28), line: rgb(65, 65, 65), hover: rgb(51, 51, 51), active: rgb(74, 74, 74), accent: rgb(118, 185, 237), text: rgb(255, 255, 255), dim: rgb(204, 204, 204) },
 ];
 
 /// Status colours shared by every style (Apple's dark-mode system green, yellow, red).
@@ -416,7 +421,8 @@ pub const WARN: u32 = rgb(255, 214, 10);
 pub const BAD: u32 = rgb(255, 69, 58);
 
 pub fn pal() -> &'static Pal {
-    let base = &PALS[ALL.iter().position(|&s| s == style()).unwrap_or(0)];
+    let current = style();
+    let base = &PALS[ALL.iter().position(|&s| s == current).unwrap_or(0)];
     let Some(o) = custom_colors() else { return base };
     // one leaked copy per (style, overrides): a handful at most, and pal() has to hand out a reference
     static CACHE: std::sync::Mutex<Vec<(usize, [u32; 7], &'static Pal)>> = std::sync::Mutex::new(Vec::new());
@@ -728,6 +734,7 @@ pub fn ui_face() -> &'static str {
     match style() {
         s if s.mono() => "Consolas",
         Style::Win98 => "Tahoma",
+        Style::Win10 => "Segoe UI",
         _ => sans_face(),
     }
 }
@@ -777,6 +784,7 @@ fn valid_icon_size(v: u8) -> Option<u8> {
 
 /// Icon size as a percentage of the original, 60 by default. Re-read once a second.
 pub fn icon_size() -> u8 {
+    if style() == Style::Win10 { return 100; }
     if now_ms().saturating_sub(ICON_SIZE_AT.load(Relaxed)) > 1000 {
         let v = icon_size_file().and_then(|f| std::fs::read_to_string(f).ok())
             .and_then(|s| s.trim().parse::<u8>().ok()).and_then(valid_icon_size).unwrap_or(60);

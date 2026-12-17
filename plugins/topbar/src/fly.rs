@@ -2,6 +2,7 @@
 // (+ brightness), calendar. One popup window; what it shows depends on `Kind`.
 mod appicons;
 mod start;
+pub(crate) mod start10;
 mod radio;
 mod calendar;
 mod tiles;
@@ -57,6 +58,9 @@ enum Act {
     NoteOpen(u32), // read it in full (#339)
     NoteClear,
     App(usize), // index into the filtered list
+    PinnedTile(usize), // same launch target, independent hover/hit area
+    PowerList,
+    ExpandRail,
     Power(u8),  // 0 lock, 1 sleep, 2 restart, 3 shut down
     Media(u8),  // quick settings' player: 0 previous, 1 play / pause, 2 next
     Keyboard,   // the on-screen keyboard button in the Start search field
@@ -85,6 +89,7 @@ struct Conn {
 #[derive(Clone)]
 struct AppEntry {
     name: String,
+    roman: Option<Box<str>>,
     lower: String,
     initials: String,
     path: Vec<u16>,
@@ -95,13 +100,15 @@ struct AppEntry {
 }
 
 impl AppEntry {
+    fn sort_name(&self) -> &str { self.roman.as_deref().unwrap_or(&self.lower) }
+
     fn new(name: String, path: Vec<u16>, loose: bool) -> Self {
         let lower = name.to_lowercase();
         let initials: String = lower.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.chars().next()).collect();
         let path_str = wstr(&path);
         let is_store = path_str.starts_with("shell:");
         let is_group = path_str.starts_with(GROUP);
-        Self { name, lower, initials, path, path_str, is_store, is_group, loose }
+        Self { name, roman: None, lower, initials, path, path_str, is_store, is_group, loose }
     }
 }
 
@@ -467,6 +474,7 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             v
         }
         Kind::Start => {
+            if start10::visible() { return start10::rects(w, h); }
             let f = filtered();
             let s = SCROLL.get();
             let mut v: Vec<_> = (0..start_rows()).filter(|i| s + i < f.len()).map(|i| (app_rect(w, i), Act::App(s + i))).collect();
@@ -613,7 +621,7 @@ unsafe fn anim_step(hw: HWND) {
 /// plain toggle then opened it again with its animation (#140): a panel of this kind closed that way just now stays closed.
 pub fn toggle_click(k: Kind) {
     let (dk, t) = DEACT.replace((None, 0));
-    if dk == Some(k) && unsafe { now_ms() }.saturating_sub(t) < 400 {
+    if dk == Some(k) && !(k == Kind::Start && start10::SEARCH_PAGE.get()) && unsafe { now_ms() }.saturating_sub(t) < 400 {
         return;
     }
     toggle(k);
@@ -650,8 +658,9 @@ pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
         return;
     }
     let (w, h) = (sc(size(k).0), sc(size(k).1));
-    let x = if k == Kind::Start { (bar.left + bar.right - w) / 2 } else { bar.right - w - sc(8) };
-    let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
+    let pad = if win10::enabled() { 0 } else { sc(8) };
+    let x = if k != Kind::Start { bar.right - w - pad } else if win10::enabled() { bar.left } else { (bar.left + bar.right - w) / 2 };
+    let y = if top { bar.bottom + pad } else { bar.top - pad - h };
     // a shorter monitor than the main one: keep the top (Start's search field) on it, the bar may cover the bottom (#474)
     let mut mi: MONITORINFO = unsafe { zeroed() };
     mi.cbSize = size_of::<MONITORINFO>() as u32;
@@ -687,11 +696,19 @@ unsafe fn begin_state_reads(hw: HWND, k: Kind) {
     deliver_reads(hw, k);
 }
 
-pub fn toggle(k: Kind) {
+pub fn toggle(k: Kind) { toggle_inner(k, false); }
+
+pub(super) fn toggle_search() {
+    let (dk, t) = DEACT.replace((None, 0));
+    if dk == Some(Kind::Start) && start10::SEARCH_PAGE.get() && unsafe { now_ms() }.saturating_sub(t) < 400 { return; }
+    toggle_inner(Kind::Start, true);
+}
+
+fn toggle_inner(k: Kind, search: bool) {
     // The panel counts as open only while its window is alive: Alt+F4 (or anything else destroying the window behind our
     // back) leaves the state saying "open", and then every Win press would only "close" a dead window and never open a new
     // one — the button looks dead until the bar restarts.
-    if FLY.get() == Some(k) && unsafe { IsWindow(FH.get()) } != 0 {
+    if FLY.get() == Some(k) && unsafe { IsWindow(FH.get()) } != 0 && (k != Kind::Start || start10::SEARCH_PAGE.get() == search) {
         return close();
     }
     // No debounce here: a Win press right after the panel closed (or while it is still fading out) must open it. The bar is
@@ -700,6 +717,9 @@ pub fn toggle(k: Kind) {
     unsafe {
         HV.with_borrow_mut(|m| m.retain(|k, _| *k < 1_000_000)); // flyout keys are >= 1_000_000: no stale glow from the last panel
         CTX.set(None);
+        start10::SEARCH_PAGE.set(search);
+        start10::POWER_LIST.set(false);
+        start10::EXPANDED.set(false);
         QUERY.set(String::new());
         QUERY_GEN.set(QUERY_GEN.get().wrapping_add(1));
         SELALL.set(false);
@@ -740,9 +760,10 @@ pub fn toggle(k: Kind) {
         let (w, h) = (sc(size(k).0), sc(size(k).1));
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let x = if vert() { side_x(w) } else { match k {
+            Kind::Start if win10::enabled() => 0,
             Kind::Start => if i18n::style::start_left() || i18n::style::align_left() { sc(8) } else { (sw - w) / 2 },
             Kind::Menu => MENU_X.get().min(sw - w - sc(8)).max(sc(8)),
-            _ => sw - w - sc(8),
+            _ => sw - w - if win10::enabled() { 0 } else { sc(8) },
         } };
         let class = wide("topbar_fly");
         // min/max, not clamp: a page taller than the screen (the bar page at 150 %) made clamp panic and the menu never
@@ -1000,7 +1021,16 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 _ => {}
             }
         }
-        Act::App(i) => {
+        Act::ExpandRail => {
+            start10::EXPANDED.set(!start10::EXPANDED.get());
+            InvalidateRect(FH.get(), null(), 0);
+        }
+        Act::PowerList => {
+            start10::POWER_LIST.set(!start10::POWER_LIST.get());
+            CONFIRM.set(-1);
+            InvalidateRect(FH.get(), null(), 0);
+        }
+        Act::App(i) | Act::PinnedTile(i) => {
             if launch(i) {
                 close();
             }
@@ -1150,7 +1180,12 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_LBUTTONDOWN => {
             let hit = act_at(k, x, y);
-            if CTX.with_borrow(|c| c.is_some()) && !matches!(hit, Some((_, Act::Ctx(_)))) {
+            if k == Kind::Start && start10::POWER_LIST.get() && !matches!(hit, Some((_, Act::Power(1..=3) | Act::PowerList))) {
+                start10::POWER_LIST.set(false);
+                CONFIRM.set(-1);
+            } else if k == Kind::Start && start10::EXPANDED.get() && !matches!(hit, Some((_, Act::ExpandRail | Act::Power(_) | Act::Settings(_) | Act::PowerList))) {
+                start10::EXPANDED.set(false);
+            } else if CTX.with_borrow(|c| c.is_some()) && !matches!(hit, Some((_, Act::Ctx(_)))) {
                 CTX.set(None); // a click beside the open menu only closes it
             } else if let Some((rc, a)) = hit {
                 // a tile acts when the button comes up: until then it may be a drag
@@ -1167,7 +1202,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_RBUTTONUP => {
             match (k, act_at(k, x, y)) {
-                (Kind::Start, Some((_, Act::App(i)))) => app_menu(hw, i, x, y),
+                (Kind::Start, Some((_, Act::App(i) | Act::PinnedTile(i)))) => app_menu(hw, i, x, y),
                 (Kind::Start, Some((_, Act::Power(1)))) => {
                     let mut at = POINT { x, y };
                     ClientToScreen(hw, &mut at);
@@ -1230,6 +1265,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 let up = (wp >> 16) as i16 > 0;
                 let st = if grid() { GRID_COLS } else { 2 };
                 SCROLL.set(if up { SCROLL.get().saturating_sub(st) } else { (SCROLL.get() + st).min(scroll_max()) });
+                if start10::visible() { SEL.set(SCROLL.get()); }
                 InvalidateRect(hw, null(), 0);
             }
         }
@@ -1242,11 +1278,17 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 SEL.set(s);
                 let row = s - s % start_step(); // the grid scrolls by whole rows
                 SCROLL.set(SCROLL.get().min(row).max((row + start_step()).saturating_sub(start_rows())));
+                if start10::visible() { start10::ensure_visible(s); }
                 InvalidateRect(hw, null(), 0);
             }
         }
         WM_CHAR => {
             let c = wp as u32;
+            if c != 27 && k == Kind::Start && win10::enabled() {
+                start10::POWER_LIST.set(false);
+                start10::EXPANDED.set(false);
+                CONFIRM.set(-1);
+            }
             if k == Kind::Cal && c != 27 {
                 // typing in the calendar goes to the reminder field
                 REM_PAST.set(false);
@@ -1258,7 +1300,11 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             } else if k == Kind::Cal && REM_TEXT.with_borrow(|t| !t.is_empty()) {
                 REM_TEXT.set(String::new()); // Esc clears the field first, the next one closes
             } else if c == 27 {
-                if CTX.with_borrow(|c| c.is_some()) {
+                if k == Kind::Start && start10::POWER_LIST.replace(false) {
+                    CONFIRM.set(-1);
+                } else if k == Kind::Start && start10::EXPANDED.replace(false) {
+                    CONFIRM.set(-1);
+                } else if CTX.with_borrow(|c| c.is_some()) {
                     CTX.set(None);
                 } else if PASS.with_borrow(|p| p.is_some()) {
                     PASS.set(None);

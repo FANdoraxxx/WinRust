@@ -14,6 +14,13 @@ pub(super) fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; OPTS.len()] 
 }
 
 pub(crate) fn opt(o: Opt) -> u32 {
+    if win10::enabled() {
+        match o {
+            Opt::NoGear | Opt::StartFirst | Opt::NoStore => return 1,
+            Opt::FitContent | Opt::StartGrid => return 0,
+            _ => {}
+        }
+    }
     opt_vals()[o as usize].load(Relaxed)
 }
 

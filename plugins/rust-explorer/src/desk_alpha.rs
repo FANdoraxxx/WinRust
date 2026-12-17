@@ -167,6 +167,7 @@ unsafe fn desktop_icon_font() -> (String, i32) {
 
 unsafe fn label_font_px() -> f32 {
     let (_, base_h) = desktop_icon_font();
+    if winrust_common::style::style() == winrust_common::style::Style::Win10 { return base_h as f32; }
     crate::desk_metrics::label_font_px(base_h, crate::desktop_scale())
 }
 
@@ -443,12 +444,22 @@ unsafe fn render_core(list: HWND, dirty_opt: Option<RECT>, paint_dc: Option<HDC>
                 GdipSetClipRectI(g, eff.left, eff.top, eff.right - eff.left, eff.bottom - eff.top, CombineModeReplace);
                 GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
                 GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-                let (accent, rad) = (ui::pal().accent, ui::sc(4) as f32);
+                let ten = winrust_common::style::style() == winrust_common::style::Style::Win10;
+                let (accent, rad) = if ten { (GetSysColor(COLOR_HIGHLIGHT), 0.0) } else { (ui::pal().accent, ui::sc(4) as f32) };
 
                 for it in &items {
                     if !rects_intersect(rect_inflate(it.tile, 6), eff) { continue; }
                     let is_hot = hot == it.idx as isize;
                     if it.drop_lit { draw_rounded_rect(g, it.tile, rad, argb(96, accent), Some((argb(215, accent), 1.5))); }
+                    else if ten && (it.sel || is_hot) {
+                        // The desktop uses a translucent, square glass selection with a 1 px rim.
+                        let (body, line) = match (it.sel, is_hot) {
+                            (true, true) => (0x54FF_FFFF, 0xADFF_FFFF),
+                            (true, false) => (0x40FF_FFFF, 0x8AFF_FFFF),
+                            _ => (0x24FF_FFFF, 0x52FF_FFFF),
+                        };
+                        draw_rounded_rect(g, it.tile, 0.0, body, Some((line, 1.0)));
+                    }
                     else if it.sel && is_hot { draw_rounded_rect(g, it.tile, rad, 0x4DFF_FFFF, Some((0x9EFF_FFFF, 1.0))); }
                     else if it.sel { draw_rounded_rect(g, it.tile, rad, 0x3DFF_FFFF, Some((0x7AFF_FFFF, 1.0))); }
                     else if is_hot { draw_rounded_rect(g, it.tile, rad, 0x24FF_FFFF, Some((0x3DFF_FFFF, 1.0))); }

@@ -59,12 +59,13 @@ pub(super) unsafe fn paint(hw: HWND, k: Kind) {
         Kind::Cal => paint_cal(dc, w, f_txt, f_small, f_glyph, f_title, f_semi, f_gs, f_label),
         Kind::Wifi => paint_wifi(dc, k, w, f_txt, f_small, f_glyph, f_title, f_semi, f_gs),
         Kind::Menu => paint_menu(dc, k, w, f_txt, f_small, f_glyph, f_title, f_gs),
+        Kind::Start if start10::visible() => start10::paint(dc, w, h, f_txt, f_small, f_glyph),
         Kind::Start => paint_start(dc, k, w, h, f_txt, f_small, f_glyph),
     }
 
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
-    for f in [f_txt, f_small, f_glyph, f_title, f_big, f_semi, f_head, f_gs, f_label] {
+    for f in [f_txt, f_small, f_glyph, f_title, f_big, f_semi, f_head, f_gs, f_label, f_tiny] {
         DeleteObject(f);
     }
     SelectObject(dc, old);

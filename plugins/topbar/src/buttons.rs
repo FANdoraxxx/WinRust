@@ -396,8 +396,11 @@ pub(super) fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_
 }
 
 pub(super) fn layout(w: i32) -> Layout {
-    let gap = sc(4);
-    let clock = (w - sc(6) - clock_w(), w - sc(6));
+    let ten = win10::enabled() && !vert();
+    let gap = if ten { 0 } else { sc(4) };
+    let inset = if ten { 0 } else { sc(GEAR_X.0) };
+    let clock_end = w - sc(if ten { 42 } else { 6 });
+    let clock = (clock_end - clock_w(), clock_end);
     let power = if power_keys().is_empty() {
         (clock.0, clock.0)
     } else {
@@ -417,14 +420,14 @@ pub(super) fn layout(w: i32) -> Layout {
         let idle_pins = labeled.iter().skip(1).filter(|&&on| !on).count() as i32;
         let compact_n = lead + i32::from(!sl) + idle_pins;
         let right_edge = apps.0 - sc(8);
-        let base_left = sc(GEAR_X.0) + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
+        let base_left = inset + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
         let avail = (right_edge - (base_left + if sl { icon_max + gap } else { 0 })).max(1);
         let (bw, lw) = compute_widths(avail, gap, compact_n, labeled_n, icon_min, icon_max, label_max, fit_mode());
         let (start_left_x, gear_x) = if sl {
             let sx = sc(GEAR_X.0);
             (sx, sx + bw + gap)
         } else {
-            (0, sc(GEAR_X.0))
+            (0, inset)
         };
         let left_min = gear_x + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
         let gaps = (compact_n + labeled_n - 1).max(0) * gap;
@@ -454,9 +457,9 @@ pub(super) fn layout(w: i32) -> Layout {
     // and never below 16 px.
     let total_n = (btns_len + lead).max(1); // + the search and Task View slots
     let group_n = (total_n - i32::from(sl)).max(1);
-    let pitch = fit::compact_width(icon_px(), sc(8)); // the number `fit_content_w()` reserves per compact button
+    let pitch = if ten { sc(48) } else { fit::compact_width(icon_px(), sc(8)) };
     let gear_air = if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
-    let left_min = sc(GEAR_X.0) + if sl { pitch + gap } else { 0 } + gear_air; // clear of the gear (and Start if pinned left)
+    let left_min = inset + if sl { pitch + gap } else { 0 } + gear_air; // clear of the gear (and Start if pinned left)
     let room = (apps.0 - sc(8) - left_min).max(sc(16)); // from the left end of the row to the tray icons
     let bw = if fit_mode() || group_n * (pitch + gap) - gap <= room { pitch } else { (((room + gap) / group_n) - gap).clamp(sc(16), pitch) };
     let group_w = group_n * (bw + gap) - gap;
@@ -486,6 +489,7 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
         return GEAR;
     }
     if x >= l.clock.1 {
+        if win10::enabled() && !vert() && x < l.clock.1 + sc(36) { return NOTICES; }
         return SHOWDESK;
     }
     if x >= l.clock.0 {
