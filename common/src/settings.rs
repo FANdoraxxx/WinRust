@@ -1,4 +1,5 @@
-//! Opens a Settings page (`ms-settings:...`). Settings is a Store app: it opens only while Explorer is the shell (activation
+//! The portable Win10 session uses its bundled rust-settings and never lends the desktop to Explorer.
+//! In an installed session Windows Settings is a Store app: it opens only while Explorer is the shell (activation
 //! fails with 0x80040900 otherwise, also with a shell window of our own registered). So with rust-explorer in place of Explorer:
 //! start Explorer for as long as Settings is open, then end it again, which keeps the RAM saving. Done on a background thread:
 //! it waits for processes, a hook or UI thread must not. Shared by Win+I (reshell) and the topbar's menus.
@@ -13,6 +14,13 @@ use windows_sys::Win32::{
 };
 
 const SETTINGS: &str = "SystemSettings.exe";
+pub const SESSION_STOP: &str = r"Local\WinRust10.Standalone.Stop";
+
+/// Set on the session desktop, bar and their on-demand Settings window.
+pub fn standalone() -> bool {
+    static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ACTIVE.get_or_init(|| std::env::args().any(|arg| arg == "--win10-session"))
+}
 const ENROLL: &str = "CredentialEnrollmentManager.exe"; // the PIN / Windows Hello setup dialog
 
 fn w(s: &str) -> Vec<u16> {
@@ -196,6 +204,7 @@ fn explorer_is_configured_shell() -> bool {
 /// shell (ReplaceExplorer off), our windows wait for it. Returns at once in every other case, gives up when no explorer.exe
 /// has appeared within 10 s (it is not coming) and after `max` in any case. True when Explorer is the shell.
 pub fn wait_for_explorer(max: Duration) -> bool {
+    if standalone() { return false; }
     let up = || explorer_shell() && explorer_tray();
     if up() || crate::reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1) || !explorer_is_configured_shell() {
         return up();
@@ -230,7 +239,44 @@ pub fn explorer_lent() -> bool {
     true
 }
 
+/// Keep the original AppsFolder identity for icons and existing pins, but not for activation.
+pub const SETTINGS_APP: &str = r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+
+pub fn is_settings_app(id: &str) -> bool {
+    id.eq_ignore_ascii_case(SETTINGS_APP) || id.eq_ignore_ascii_case(&SETTINGS_APP[r"shell:AppsFolder\".len()..])
+}
+
+/// Only pass known page names, never a user-supplied argument or a helper switch.
+fn session_page(uri: &str) -> Option<&'static str> {
+    match uri.trim().to_ascii_lowercase().as_str() {
+        "ms-settings:" => Some("home"),
+        "ms-settings:network" | "ms-settings:network-ethernet" => Some("network"),
+        "ms-settings:personalization-background" => Some("personalization"),
+        "ms-settings:apps-volume" => Some("sound"),
+        _ => own_page(uri),
+    }
+}
+
+fn session_settings(uri: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING};
+    let message = if let Some(page) = session_page(uri) {
+        if !proc::elevated() && let Ok(mut exe) = std::env::current_exe() {
+            exe.set_file_name("rust-settings.exe");
+            if exe.is_file() && Command::new(exe).args([page, "--win10-session"]).stdin(Stdio::null()).creation_flags(0x0800_0000).spawn().is_ok() {
+                return;
+            }
+        }
+        crate::t!("Не удалось открыть rust-settings.exe.", "Cannot start rust-settings.exe. Check the standalone package and run without administrator rights.", zh: "无法启动内置设置。请检查独立版目录中的 rust-settings.exe，并使用普通权限运行。")
+    } else {
+        crate::t!("Эта страница недоступна в автономном режиме.", "This page is not available in standalone mode.", zh: "WinRust 独立模式暂不支持此设置页。")
+    };
+    unsafe { MessageBoxW(std::ptr::null_mut(), w(message).as_ptr(), w("WinRust").as_ptr(), MB_ICONWARNING); }
+}
+
 fn run(uri: &str) {
+    if standalone() {
+        return session_settings(uri);
+    }
     kill_stale();
     let mut started = false;
     let mut lent = std::ptr::null_mut();
@@ -322,6 +368,11 @@ fn own_exe() -> Option<std::path::PathBuf> {
 
 /// A second call while the first still waits is harmless.
 pub fn open(uri: &str) {
+    if standalone() {
+        let uri = uri.to_string();
+        std::thread::spawn(move || run(&uri));
+        return;
+    }
     if let (Some(page), Some(exe)) = (own_page(uri), own_exe()) {
         if Command::new(exe).arg(page).stdin(Stdio::null()).creation_flags(0x0800_0000).spawn().is_ok() {
             return;
@@ -340,12 +391,37 @@ pub fn open(uri: &str) {
 
 /// `rust-explorer --settings <address>`: the desktop's helper, lives until Settings is closed.
 pub fn open_and_wait(uri: &str) {
+    // A direct --settings invocation does not necessarily inherit --win10-session.
+    // It must not enter the installed version's desktop teardown during a portable session.
+    unsafe {
+        let h = windows_sys::Win32::System::Threading::OpenEventW(0x0010_0000, 0, w(SESSION_STOP).as_ptr()); // SYNCHRONIZE
+        if !h.is_null() {
+            windows_sys::Win32::Foundation::CloseHandle(h);
+            return session_settings(uri);
+        }
+    }
     run(uri);
 }
 
 #[cfg(test)]
 mod tests {
     use super::own_page;
+
+    #[test]
+    fn session_targets_are_exact_and_never_helper_commands() {
+        use super::{is_settings_app, session_page, SETTINGS_APP};
+        assert!(is_settings_app(SETTINGS_APP));
+        assert!(is_settings_app(&SETTINGS_APP.split_once('\\').unwrap().1.to_uppercase()));
+        assert!(!is_settings_app(&format!("{SETTINGS_APP}.lnk")));
+        for (address, page) in [("", "home"), ("display", "display"), ("network", "network"), ("NETWORK-VPN", "network"),
+            ("personalization-background", "personalization"), ("apps-volume", "sound"), ("network-airplanemode", "bluetooth"),
+            ("appsfeatures", "apps"), ("about", "about"), ("powersleep", "power"), ("windowsupdate", "update")] {
+            assert_eq!(session_page(&format!("ms-settings:{address}")), Some(page));
+        }
+        for invalid in ["--nightlight", "ms-settings:--nightset", "ms-settings:display --nightlight", "ms-settings:defaultapps", "ms-settings:notifications"] {
+            assert_eq!(session_page(invalid), None);
+        }
+    }
 
     #[test]
     fn lent_marker_lives_as_long_as_its_handle() {

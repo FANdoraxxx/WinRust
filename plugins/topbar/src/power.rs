@@ -67,6 +67,14 @@ pub(crate) unsafe fn sleep_menu(x: i32) {
 
 /// "Close the bar" (#302): under rs-shell the bar came straight back, and without Explorer there was no taskbar to go back to.
 pub(crate) fn close_bar() {
+    if winrust_common::settings::standalone() {
+        unsafe {
+            use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE}};
+            let stop = OpenEventW(EVENT_MODIFY_STATE, 0, wide(winrust_common::settings::SESSION_STOP).as_ptr());
+            if !stop.is_null() { SetEvent(stop); CloseHandle(stop); }
+        }
+        return;
+    }
     thread::spawn(|| unsafe {
         use winrust_common::{launch, proc, settings};
         let with = |exe: &str, arg: &str| proc::pids(exe).into_iter().filter(|&p| proc::cmdline(p).is_some_and(|c| c.contains(arg))).collect::<Vec<_>>();

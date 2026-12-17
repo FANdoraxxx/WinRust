@@ -259,11 +259,20 @@ pub(crate) unsafe fn init(bar: HWND) {
     let (tx, rx) = mpsc::channel();
     LANG_WORK.lock().unwrap().replace(tx);
     let bar = bar as isize;
-    thread::spawn(move || {
+    let _ = thread::Builder::new().name("topbar-language".into()).spawn(move || {
+        let mut labels = HashMap::<isize, String>::new();
         while let Ok(target) = rx.recv() {
             let target = target as HWND;
-            let layout = GetKeyboardLayout(GetWindowThreadProcessId(target, null_mut()));
-            let label = lang_name(target, layout);
+            let tid = GetWindowThreadProcessId(target, null_mut());
+            let layout = if tid == 0 { null_mut() } else { GetKeyboardLayout(tid) };
+            let label = if layout.is_null() {
+                None
+            } else if layout as usize & 0x3ff == LANG_CHINESE as usize {
+                lang_name(target, layout) // conversion mode is live, not a property of the layout
+            } else {
+                if labels.len() >= 32 && !labels.contains_key(&(layout as isize)) { labels.clear(); }
+                Some(labels.entry(layout as isize).or_insert_with(|| layout_names(layout).1).clone())
+            };
             LANG_RESULT.lock().unwrap().replace((target as isize, layout as isize, label));
             if PostMessageW(bar as HWND, LANG_READY, 0, 0) == 0 {
                 LANG_BUSY.store(false, Relaxed);
@@ -287,15 +296,13 @@ pub(crate) unsafe fn refresh_lang() {
 
 pub(crate) unsafe fn lang_ready(bar: HWND) {
     LANG_BUSY.store(false, Relaxed);
-    let Some(result) = LANG_RESULT.lock().unwrap().take() else {
-        refresh_lang();
-        return;
-    };
+    let Some(result) = LANG_RESULT.lock().unwrap().take() else { return };
     let target = lang_target();
-    let layout = GetKeyboardLayout(GetWindowThreadProcessId(target, null_mut()));
+    let tid = GetWindowThreadProcessId(target, null_mut());
+    let layout = if tid == 0 { null_mut() } else { GetKeyboardLayout(tid) };
     let source = (result.0, result.1);
     if source != (target as isize, layout as isize) {
-        refresh_lang();
+        // A transient focus/layout mismatch is handled by the next event or fallback tick.
         return;
     }
     if update_language_label(&result) {

@@ -243,7 +243,7 @@ pub(super) fn refresh_status() {
         let mut p: SYSTEM_POWER_STATUS = zeroed();
         let ok = GetSystemPowerStatus(&mut p) != 0 && p.BatteryFlag & 128 == 0 && p.BatteryLifePercent <= 100;
         BAT.set(if ok { (p.BatteryLifePercent as i32, p.ACLineStatus == 1) } else { (-1, false) });
-        read_volume();
+        if n.is_multiple_of(2) { read_volume(); } // keyboard, wheel and slider changes still read back immediately
         let up = !find_other("Shell_TrayWnd").is_null();
         // asked again only for a new shell window: it walks the process list
         thread_local!(static SHELL: Cell<usize> = const { Cell::new(usize::MAX) });
@@ -269,7 +269,8 @@ pub(super) fn refresh_status() {
         if n.is_multiple_of(3) {
             read_wifi();
         }
-        refresh_discord();
+        // A notification badge can lag by a few seconds; avoid reading every window's title on every clock tick.
+        if n.is_multiple_of(3) { refresh_discord(); }
     }
     unsafe {
         // icons of apps that died without NIM_DELETE
@@ -283,7 +284,9 @@ pub(super) fn refresh_status() {
             })
         });
         // explorer re-raises its own Shell_TrayWnd now and then; ours must stay in front so apps keep finding it first
-        SetWindowPos(HOST.get(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if EXPLORER_UP.load(Relaxed) {
+            SetWindowPos(HOST.get(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
 }
 

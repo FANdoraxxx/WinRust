@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(super) static BIN_ASKING: AtomicBool = AtomicBool::new(false);
+static BIN_WORKER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = std::sync::OnceLock::new();
 thread_local! {
     pub(super) static DESK_IL: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     pub(super) static DESK_FONT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
@@ -13,15 +13,33 @@ thread_local! {
 pub(super) fn is_bin(p: &std::path::Path) -> bool { p.file_name().is_some_and(|n| n == BIN) }
 
 /// The desktop's 2 s timer: the bin icon turns empty / full when its contents change, whoever emptied or filled it.
-pub(super) fn follow_bin(list: HWND) {
-    if !BIN_ASKING.swap(true, Relaxed) {
-        std::thread::spawn(|| {
+pub(super) fn follow_bin(list: HWND, query: bool) {
+    let worker = BIN_WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new().name("desktop-recycle-status".into()).spawn(move || {
             use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
-            let mut q = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, i64Size: 0, i64NumItems: 0 };
-            if unsafe { SHQueryRecycleBinW(ptr::null(), &mut q) } >= 0 { BIN_FULL.store(if q.i64NumItems > 0 { 2 } else { 1 }, Relaxed); }
-            BIN_ASKING.store(false, Relaxed);
-        });
-    }
+            // Same per-user directories as recycle::list. Never enumerate their
+            // contents on a timer; only ask Shell for a count after a change.
+            let sid = recycle::user_sid();
+            let mut previous = None;
+            let mut checked = std::time::Instant::now();
+            while rx.recv().is_ok() {
+                let stamp = sid.as_ref().map(|sid| recycle::drives().into_iter().map(|root| {
+                    let modified = std::fs::metadata(format!(r"{root}$Recycle.Bin\{sid}")).and_then(|m| m.modified()).ok();
+                    (root, modified)
+                }).collect::<Vec<_>>());
+                // A nonstandard volume might not expose a usable directory timestamp.
+                if stamp.is_some() && previous == stamp && checked.elapsed().as_secs() < 60 { continue; }
+                let mut q = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, i64Size: 0, i64NumItems: 0 };
+                if unsafe { SHQueryRecycleBinW(ptr::null(), &mut q) } >= 0 {
+                    BIN_FULL.store(if q.i64NumItems > 0 { 2 } else { 1 }, Relaxed);
+                    previous = stamp;
+                    checked = std::time::Instant::now();
+                }
+            }
+        }).ok().map(|_| tx)
+    });
+    if query && let Some(worker) = worker { let _ = worker.try_send(()); }
     let now = BIN_FULL.load(Relaxed);
     if now == 0 || BIN_SHOWN.replace(now) == now { return; }
     let i = ST.with_borrow_mut(|st| st.rows.iter_mut().position(|r| r.name == BIN).inspect(|&i| st.rows[i].icon = -1));

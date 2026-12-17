@@ -45,15 +45,25 @@ pub(super) unsafe fn exe_raw(h: HWND) -> String {
     if ok == 0 { String::new() } else { String::from_utf16_lossy(&b[..n as usize]) }
 }
 
-pub(super) unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
+/// Same eligibility filter for enumeration and WinEvent. Hidden helpers and owned
+/// popups are the overwhelming majority; do not send those through DWM.
+pub(super) unsafe fn button_candidate(h: HWND) -> bool {
+    if IsWindowVisible(h) == 0 || !GetWindow(h, GW_OWNER).is_null() { return false; }
     let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-    let mut cloaked = 0u32; // UWP windows that are suspended / on another desktop are visible but cloaked
-    DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as *mut _, 4);
+    if !app_style(ex) || SKIP.with_borrow(|s| s.contains(&h))
+        || !winrust_common::window_list::listed(GetWindowTextLengthW(h) > 0, ex) {
+        return false;
+    }
     let mut cls = [0u16; 32];
     let n = GetClassNameW(h, cls.as_mut_ptr(), 32) as usize;
-    let ours = String::from_utf16_lossy(&cls[..n]) == "topbar";
-    let skipped = SKIP.with_borrow(|s| s.contains(&h));
-    if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() && cloaked == 0 && !ours && winrust_common::window_list::listed(GetWindowTextLengthW(h) > 0, ex) && app_style(ex) && !skipped {
+    if cls[..n].iter().copied().eq("topbar".encode_utf16()) { return false; }
+    let mut cloaked = 0u32; // UWP windows that are suspended / on another desktop are visible but cloaked
+    DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as *mut _, 4);
+    cloaked == 0
+}
+
+pub(super) unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
+    if button_candidate(h) {
         (*(lp as *mut Vec<HWND>)).push(h);
     }
     1

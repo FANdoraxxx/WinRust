@@ -9,12 +9,6 @@ thread_local! {
     pub(super) static FS_POLL: Cell<bool> = const { Cell::new(true) }; // timer 3 runs (set in main)
 }
 
-/// True when the foreground window covers the whole primary monitor (game, F11 video, presentation).
-/// A maximized window does not: the bar's reserved strip keeps it below the bar.
-pub(super) unsafe fn fullscreen_now(bar: HWND) -> bool {
-    fullscreen_monitors(bar).iter().any(|m| (m[0], m[1]) == (0, 0))
-}
-
 /// Does a fullscreen window keep its monitor while `fg` has the focus? Yes unless something else was brought up on that
 /// very monitor: working on another screen does not end a video or a game on this one.
 pub(super) fn keeps_fullscreen(is_fg: bool, fg_is_desktop: bool, fg_on_its_monitor: bool) -> bool {
@@ -205,8 +199,10 @@ pub(super) fn hide_for_fullscreen(fullscreen: bool, start_open: bool) -> bool {
 }
 
 pub(super) unsafe fn fs_update(hwnd: HWND) {
-    second::update(hwnd);
-    let fs = hide_for_fullscreen(fs_settled(fullscreen_now(hwnd)), fly::is_open(fly::Kind::Start));
+    let covered = fullscreen_monitors(hwnd);
+    second::update_covered(&covered);
+    let primary = covered.iter().any(|m| (m[0], m[1]) == (0, 0));
+    let fs = hide_for_fullscreen(fs_settled(primary), fly::is_open(fly::Kind::Start));
     // a fullscreen game keeps the screen: the pointer at the bottom edge does not bring the bar (games park it at the
     // edges all the time); Win opens Start, which brings the bar with it
     let mut pt = POINT { x: 0, y: 0 };

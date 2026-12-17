@@ -32,30 +32,83 @@ fn note(n: &UserNotification) -> windows::core::Result<Note> {
     Ok(Note { id: n.Id()?, app, text: one_line(&parts) })
 }
 
-fn read() -> windows::core::Result<Option<Vec<Note>>> {
-    let l = UserNotificationListener::Current()?;
+fn read(l: &UserNotificationListener, reuse: bool) -> windows::core::Result<Option<Vec<Note>>> {
     if l.GetAccessStatus()? != UserNotificationListenerAccessStatus::Allowed {
         return Ok(None);
     }
     let all = l.GetNotificationsAsync(NotificationKinds::Toast)?.join()?;
-    let mut v: Vec<Note> = all.into_iter().filter_map(|n| note(&n).ok()).collect();
+    // Do not reopen AppInfo and every toast binding on an unchanged fallback tick.
+    // Explicit refreshes and notification events always obtain the latest contents.
+    let cached: std::collections::HashMap<_, _> = if reuse {
+        LIST.lock().unwrap().iter().flatten().map(|n| (n.id, n.clone())).collect()
+    } else { Default::default() };
+    let mut v: Vec<Note> = all.into_iter().filter_map(|n| {
+        n.Id().ok().and_then(|id| cached.get(&id).cloned()).or_else(|| note(&n).ok())
+    }).collect();
     v.reverse(); // newest first
     Ok(Some(v))
 }
 
-/// Runs `f` on the listener (if given), then reads the list again. One thread at a time.
-fn run(f: Option<Box<dyn FnOnce(&UserNotificationListener) + Send>>) {
-    if BUSY.swap(true, Relaxed) && f.is_none() {
-        return;
-    }
-    std::thread::spawn(move || {
-        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
-        if let (Some(f), Ok(l)) = (f, UserNotificationListener::Current()) {
-            f(&l);
-        }
-        *LIST.lock().unwrap() = read().ok().flatten();
-        BUSY.store(false, Relaxed);
-    });
+/// Runs actions serially on one COM-initialized thread. Polls are coalesced; button actions are never dropped.
+type Action = Box<dyn FnOnce(&UserNotificationListener) + Send>;
+
+enum Request { Poll, Changed, Refresh, Act(Action) }
+
+fn worker() -> Option<&'static std::sync::mpsc::Sender<Request>> {
+    use std::{sync::{OnceLock, mpsc}, time::{Duration, Instant}};
+    static WORK: OnceLock<Option<mpsc::Sender<Request>>> = OnceLock::new();
+    WORK.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new().name("topbar-notifications".into()).spawn(move || {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+            unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+            let mut listener = None;
+            let mut subscription = None;
+            while let Ok(req) = rx.recv() {
+                let fallback = matches!(req, Request::Poll);
+                let is_poll = matches!(req, Request::Poll | Request::Changed);
+                let passive = !matches!(req, Request::Act(_));
+                if listener.is_none() { listener = UserNotificationListener::Current().ok(); }
+                if let Request::Act(f) = req {
+                    if let Some(l) = &listener { f(l); }
+                }
+                let result = listener.as_ref().map(|l| read(l, fallback));
+                if subscription.is_none() && matches!(&result, Some(Ok(Some(_)))) {
+                    if let Some(l) = &listener {
+                        // Some unpackaged sessions never receive this event. The bounded fallback still runs.
+                        subscription = l.NotificationChanged(&windows::Foundation::TypedEventHandler::new(|_, _| {
+                            schedule(Request::Changed);
+                            Ok(())
+                        })).ok();
+                    }
+                }
+                if is_poll && !matches!(&result, Some(Ok(Some(_)))) {
+                    POLL_RETRY.lock().unwrap().replace(Instant::now() + Duration::from_secs(30));
+                } else {
+                    POLL_RETRY.lock().unwrap().take();
+                }
+                if is_poll {
+                    if let Some(Ok(Some(v))) = result { publish(v); }
+                } else {
+                    *LIST.lock().unwrap() = result.and_then(Result::ok).flatten();
+                }
+                if passive { BUSY.store(false, Relaxed); }
+            }
+        }).ok().map(|_| tx)
+    }).as_ref()
+}
+
+static POLL_RETRY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static FALLBACK_NEXT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn schedule(req: Request) {
+    let passive = matches!(req, Request::Poll | Request::Changed | Request::Refresh);
+    if passive && BUSY.swap(true, Relaxed) { return; }
+    if worker().is_none_or(|tx| tx.send(req).is_err()) && passive { BUSY.store(false, Relaxed); }
+}
+
+fn run(f: Option<Action>) {
+    schedule(f.map_or(Request::Refresh, Request::Act));
 }
 
 pub fn refresh() {
@@ -73,25 +126,28 @@ fn fresh(seen: &mut Option<Vec<u32>>, now: &[Note]) -> Vec<Note> {
 }
 
 /// Looks for new notifications and tells the bar; nothing pops up over a game, a presentation or in quiet hours.
-// shortcut: asked every 4 s; Windows gives its own event only to packaged apps
+// Keep a periodic fallback even when the runtime accepted the change subscription.
 pub fn poll() {
-    if BUSY.swap(true, Relaxed) {
-        return;
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    if POLL_RETRY.lock().unwrap().is_some_and(|t| now < t) { return; }
+    let mut next = FALLBACK_NEXT.lock().unwrap();
+    if next.is_some_and(|t| now < t) { return; }
+    *next = Some(now + Duration::from_secs(16));
+    drop(next);
+    schedule(Request::Poll);
+}
+
+fn publish(v: Vec<Note>) {
+    let new = fresh(&mut SEEN.lock().unwrap(), &v);
+    *LIST.lock().unwrap() = Some(v);
+    if new.is_empty() { return; }
+    let mut quns = 0;
+    let free = unsafe { windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut quns) } < 0 || quns == 5;
+    if free {
+        FRESH.lock().unwrap().extend(new.into_iter().take(ROWS));
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(super::BAR.load(Relaxed) as _, super::TOAST, 0, 0) };
     }
-    std::thread::spawn(|| {
-        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
-        if let Ok(Some(v)) = read() {
-            let new = fresh(&mut SEEN.lock().unwrap(), &v);
-            *LIST.lock().unwrap() = Some(v);
-            let mut quns = 0;
-            let free = unsafe { windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut quns) } < 0 || quns == 5; // QUNS_ACCEPTS_NOTIFICATIONS
-            if !new.is_empty() && free {
-                FRESH.lock().unwrap().extend(new.into_iter().take(ROWS));
-                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(super::BAR.load(Relaxed) as _, super::TOAST, 0, 0) };
-            }
-        }
-        BUSY.store(false, Relaxed);
-    });
 }
 
 /// The row has room for one line: the whole text in a box (#339).

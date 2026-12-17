@@ -108,6 +108,12 @@ pub(crate) unsafe fn update(main: HWND) {
         return;
     }
     let covered = fullscreen_monitors(main);
+    update_covered(&covered);
+}
+
+pub(crate) unsafe fn update_covered(covered: &[[i32; 4]]) {
+    let list = bars();
+    if list.is_empty() { return; }
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
     for (w, m) in list {
@@ -135,6 +141,11 @@ pub(crate) unsafe fn invalidate() {
     for (w, _) in bars() {
         InvalidateRect(w, null(), 0);
     }
+}
+
+/// Secondary monitors have their own independent selection of pinned icons.
+pub(crate) unsafe fn invalidate_tray() {
+    if BARS.with_borrow(|b| !b.is_empty()) && !kept_file().trim().is_empty() { invalidate(); }
 }
 
 /// Removes the bars and gives their strips back.

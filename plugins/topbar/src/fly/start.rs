@@ -158,6 +158,13 @@ pub fn load_apps() {
             }
         }
     }
+    // AppsFolder can be empty without Explorer. Keep the same key as existing Start pins.
+    if winrust_common::settings::standalone() && !v.iter().any(|a| winrust_common::settings::is_settings_app(&a.path_str)) {
+        let name = t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", tw: "設定");
+        if !have.contains(&name.to_lowercase()) {
+            v.push(AppEntry::new(name.into(), wide(winrust_common::settings::SETTINGS_APP), false));
+        }
+    }
     // the classic panels Windows' own search finds and neither list above has (#307)
     let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     for (name, file) in [

@@ -1850,16 +1850,21 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             desk::SPAWN_WORKERW if desk() => { desk::spawn_workerw(h); 0 }
             WM_TIMER if desk() && wp == 9 => { KillTimer(h, 9); desk::check_live(h, ST.with_borrow(|st| st.list)); 0 }
             WM_TIMER if desk() && wp == 7 => {
-                follow_wallpaper(h);
+                thread_local!(static DESK_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+                let tick = DESK_TICK.get();
+                DESK_TICK.set(tick.wrapping_add(1));
+                // Real wallpaper/work-area changes already arrive through WM_SETTINGCHANGE. Keep a slower safety net.
+                if tick.is_multiple_of(3) { follow_wallpaper(h); }
                 let list = ST.with_borrow(|st| st.list);
-                if set_desktop_spacing(list) { reload(h); }
+                if tick.is_multiple_of(3) && set_desktop_spacing(list) { reload(h); }
                 desk::check_live(h, list);
-                follow_bin(list);
+                follow_bin(list, tick.is_multiple_of(2));
                 0
             }
             // Alt+F4 on the desktop or its icon list (Windows passes it up to us) ends up here. Like Explorer's desktop it
             // offers to shut down; DefWindowProcW would destroy the desktop, wallpaper and icons included (#189)
             WM_CLOSE if desk() => { power::ask(); 0 }
+            WM_APP_STOP_DESKTOP if desk() && winrust_common::settings::standalone() => { DestroyWindow(h); 0 }
             WM_DESTROY => { if !desk() { save_place(h); } shellwin::revoke(); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(h, m, wp, lp),
         }
@@ -1879,6 +1884,8 @@ fn namespace_target() -> Option<String> {
 fn bin_wanted() -> bool {
     env::args().any(|a| a == "--bin") || namespace_target().is_some_and(|t| { let l = t.to_lowercase(); l.contains("645ff040-5081-101b-9f08-00aa002f954e") || l.ends_with("recyclebinfolder") })
 }
+
+const WM_APP_STOP_DESKTOP: u32 = WM_APP + 0x310;
 
 fn main() {
     if env::args().nth(1).as_deref() == Some("--settings") {

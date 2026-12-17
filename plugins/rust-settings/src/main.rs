@@ -33,6 +33,7 @@ mod rows;
 mod draw;
 mod input;
 mod prompts;
+mod session;
 use labels::*;
 use rows::*;
 use draw::*;
@@ -311,6 +312,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0;
         }
         match msg {
+            session::NAVIGATE if winrust_common::settings::standalone() => {
+                session::navigate(hwnd, wp);
+                0
+            }
             WM_PAINT => {
                 paint(hwnd);
                 0
@@ -415,6 +420,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_TIMER if wp == 2 => {
+                if IsIconic(hwnd) != 0 { return 0; }
                 let (page, n) = APP.with_borrow_mut(|a| {
                     a.ticks += 1;
                     (a.page, a.ticks)
@@ -493,6 +499,13 @@ fn main() {
     if let [_, cmd, k] = &std::env::args().collect::<Vec<_>>()[..] && cmd == "--nightset" {
         return ext::set_night(k.parse().unwrap_or(0));
     }
+    let arg = std::env::args().nth(1).unwrap_or_default();
+    let start = page_for(&arg);
+    let portable = winrust_common::settings::standalone();
+    let gate = portable.then(session::Startup::lock);
+    if portable && session::reuse(if arg == "home" { None } else { Some(start) }) {
+        return;
+    }
     audio::init();
     unsafe {
         let (mut token, mut input): (usize, windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput) = (0, std::mem::zeroed());
@@ -500,19 +513,21 @@ fn main() {
         windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()); // for the smooth rounded shapes
         SetProcessDPIAware();
         let dpi = GetDpiForSystem() as i32;
-        let start = std::env::args().nth(1).map_or(0, |a| page_for(&a));
-        let (pg, lay) = (pages(), display::layout()); // read before the borrow: COM calls inside can run the window procedure
-        APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi, a.layout) = (pg, start, dpi, lay));
+        let pg = pages(); // dynamic rows and monitor layout are read by goto(), not for every page at startup
+        APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi) = (pg, start, dpi));
         refresh_fonts();
-        let (inst, class) = (GetModuleHandleW(null()), wide("WinRustSettings"));
+        let (inst, class) = (GetModuleHandleW(null()), wide(if portable { session::CLASS } else { "WinRustSettings" }));
         let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
         let p = winrust_common::place::centered(940 * dpi / 96, 620 * dpi / 96);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
+        if hwnd.is_null() { return; }
         frame(hwnd);
         MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
         wifi::watch(hwnd);
         goto(hwnd, start); // reads the page fresh and starts what it needs (a Wi-Fi scan, the Bluetooth lists)
+        drop(gate);
+        if portable { SetForegroundWindow(hwnd); }
         SetTimer(hwnd, 2, 4000, None);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
@@ -552,6 +567,10 @@ mod tests {
     fn every_page_has_its_keys() {
         assert_eq!(pages().len(), PAGE_KEYS.len());
         assert_eq!(page_for("ms-settings:network-status"), 3);
+        for (i, name) in ["display", "sound", "power", "network", "bluetooth", "apps", "update", "personalization", "contextmenu", "about"].iter().enumerate() {
+            assert_eq!(page_for(name), i);
+        }
+        assert_eq!(page_for("home"), 0);
     }
 
     #[test]

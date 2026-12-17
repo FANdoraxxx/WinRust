@@ -191,6 +191,8 @@ const WIN_X: u32 = WM_APP + 17; // posted by the keyboard hook: Win+X = our powe
 const TOAST: u32 = WM_APP + 20; // posted by notif::poll: new notifications wait in notif::FRESH
 const NEXT_LANG: u32 = WM_APP + 16; // posted by the keyboard hook: Win+Space with no explorer (wp 1 = Shift held: previous layout)
 const LANG_TIMER: usize = 10; // 9 is the charging animation
+const LANG_INPUT: u32 = WM_APP + 43; // an input-language shortcut may have changed the focused IME
+const LANG_BURST_TIMER: usize = 11;
 const LANG_READY: u32 = WM_APP + 21; // a lang worker has a new label
 const TILE_WINDOWS: u32 = WM_APP + 19; // posted by the keyboard hook: Ctrl+Alt+T
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
@@ -703,6 +705,14 @@ unsafe fn appbar_new(hwnd: HWND) {
     EXP_TRAY.set(tray()[0]);
 }
 
+/// Slow only background status reads while nobody is using the desktop. A focused or open bar stays responsive.
+fn low_activity() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    if fly::any_open() || HOT.get() != NONE { return false; }
+    let mut input = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe { GetLastInputInfo(&mut input) != 0 && (GetTickCount64() as u32).wrapping_sub(input.dwTime) >= 8_000 }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if (msg == WM_THEMECHANGED || (msg == WM_SETTINGCHANGE && wp == 0)) && i18n::style::refresh_windows_look() {
         // A saved look can change the bar's shape and opacity too, not just its RGB palette.
@@ -723,13 +733,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return handle_appcommand(hwnd, appcommand_of(lp)) as isize;
         }
         let w = lp as HWND;
-        match wp {
-            0x8006 => FLASH.with_borrow_mut(|f| if !f.contains(&w) { f.push(w) }), // HSHELL_FLASH
-            4 | 0x8004 | 2 => FLASH.with_borrow_mut(|f| f.retain(|&x| x != w)), // activated (HSHELL_WINDOWACTIVATED / RUDEAPPACTIVATED), destroyed
-            _ => return 0,
+        let changed = FLASH.with_borrow_mut(|f| {
+            let n = f.len();
+            match wp {
+                0x8006 if !f.contains(&w) => f.push(w), // HSHELL_FLASH
+                4 | 0x8004 | 2 => f.retain(|&x| x != w), // activated or destroyed
+                _ => {}
+            }
+            n != f.len()
+        });
+        if changed {
+            InvalidateRect(hwnd, null(), 0);
+            second::invalidate();
+        } else if matches!(wp, 4 | 0x8004) {
+            repaint_if_changed(hwnd, false);
         }
-        InvalidateRect(hwnd, null(), 0);
-        second::invalidate();
         return 0;
     }
     if msg != 0 && msg == TB_MSG.get() {
@@ -780,6 +798,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             refresh_lang();
         }
         WM_TIMER if wp == LANG_TIMER => refresh_lang(),
+        LANG_INPUT => {
+            // The hook runs before the app sees the key. Give the new input state time to arrive.
+            SetTimer(hwnd, LANG_BURST_TIMER, 60, None);
+        }
+        WM_TIMER if wp == LANG_BURST_TIMER => {
+            KillTimer(hwnd, LANG_BURST_TIMER);
+            refresh_lang();
+        }
         LANG_READY => lang_ready(hwnd),
         WM_TIMER if wp == 9 => _ = InvalidateRect(hwnd, null(), 0), // the next charging bar
         WM_TIMER if wp == 4 => {
@@ -819,19 +845,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_DROPFILES => on_drop(hwnd, wp as HDROP),
-        WM_TIMER if wp == 8 => {
-            // window events since the last look (win_event): one refresh for the whole burst
-            KillTimer(hwnd, 8);
-            WIN_DIRTY.set(false);
-            hide_taskbar_if_shown();
-            refresh_windows();
-            keep_in_place(hwnd); // content-fit sizing follows opened, closed, or retitled app buttons immediately
-            repaint_if_changed(hwnd, false);
-        }
+        WM_TIMER if wp == 8 => events::flush_buttons(hwnd),
         WM_TIMER => {
             hide_taskbar_if_shown();
-            if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
-            refresh_status();
+            thread_local!(static HOUSEKEEPING: Cell<u32> = const { Cell::new(0) });
+            let tick = HOUSEKEEPING.get().wrapping_add(1);
+            HOUSEKEEPING.set(tick);
+            // Work-area changes already have a WM_SETTINGCHANGE / ABN_POSCHANGED path.
+            if tick.is_multiple_of(4) && work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
+            if low_activity() && !tick.is_multiple_of(3) {
+                rem::check(); // reminders and clock/animations still run at their regular cadence
+            } else {
+                refresh_status();
+            }
             if widgets::poll() {
                 if HOT.get() == CPU_METER && IsWindowVisible(TIPWND.get()) != 0 {
                     show_tip(widgets::cpu_tip(), tip_cx(&bar_layout(hwnd), CPU_METER));
@@ -847,12 +873,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     InvalidateRect(bar, &strip, 0);
                 }
             }
-            if TICK.get().is_multiple_of(5) {
-                refresh_windows(); // safety net for a window event the hook did not report
+            if tick.is_multiple_of(15) {
+                refresh_windows(); // safety net; normal window changes arrive through win_event
             }
             fs_update(hwnd); // style switches (auto-hide, dock) take effect without a window event
             drag_hover(hwnd);
-            keep_in_place(hwnd);
+            // Window events and display changes position the bar immediately; this catches missed events.
+            if tick.is_multiple_of(4) { keep_in_place(hwnd); }
             repaint_if_changed(hwnd, true);
         }
         WM_MOUSEMOVE => {
@@ -960,8 +987,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             SHAppBarMessage(ABM_REMOVE, &mut ab);
             set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
             second::release();
-            show_taskbar(OLD_STATE.get());
-            forget_taskbar_state();
+            // In standalone mode the supervisor restores Windows once BOTH children are gone.
+            if !winrust_common::settings::standalone() {
+                show_taskbar(OLD_STATE.get());
+                forget_taskbar_state();
+            }
             DestroyWindow(HOST.replace(null_mut()));
             announce(); // icons go back to explorer's tray
             PostQuitMessage(0);
@@ -1118,7 +1148,7 @@ fn main() {
         refresh();
         announce(); // apps already running re-add their icons to us
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
-        SetTimer(hwnd, LANG_TIMER, 80, None); // Shift can change IME mode without changing the layout or focus
+        SetTimer(hwnd, LANG_TIMER, 1500, None); // fallback for mouse/IME changes without a keyboard or focus event
         BAR.store(hwnd as isize, Relaxed);
         hist::init(hwnd);
         island::update(); // the Dynamic Island, when it is switched on
@@ -1132,7 +1162,7 @@ fn main() {
         for (a, b) in [(0x0016, 0x0017), (0x8000, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018)] {
             windows_sys::Win32::UI::Accessibility::SetWinEventHook(a, b, null_mut(), Some(win_event), 0, 0, 2);
         }
-        thread::spawn(|| {
+        let _ = thread::Builder::new().name("topbar-keyboard".into()).spawn(|| {
             // every key waits for this thread: a game using all cores must not delay it (#308)
             windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), 15); // THREAD_PRIORITY_TIME_CRITICAL
             let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);

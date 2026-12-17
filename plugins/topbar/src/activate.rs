@@ -136,7 +136,7 @@ pub(super) unsafe fn open(path: &[u16]) {
         bump(&p);
     }
     if p.to_lowercase().starts_with("ms-settings:") {
-        return winrust_common::settings::open(&p); // needs Explorer as shell: it is started for the time Settings is open
+        return winrust_common::settings::open(&p);
     }
     if let Some(exe) = file_manager::replacement() && let Some(target) = file_manager::target(&p, &exe) {
         target.launch(&exe, false);
@@ -145,6 +145,9 @@ pub(super) unsafe fn open(path: &[u16]) {
     // Store (MSIX) apps: by app id through the activation manager. A path into the protected package folder ("no app
     // associated") and shell:AppsFolder via explorer ("class not registered" when Explorer is not the shell) both fail.
     let aumid = if p.to_lowercase().starts_with(r"shell:appsfolder\") { Some(p[r"shell:appsfolder\".len()..].to_string()) } else { msix_app_id(&p) };
+    if winrust_common::settings::standalone() && aumid.as_deref().is_some_and(winrust_common::settings::is_settings_app) {
+        return winrust_common::settings::open("ms-settings:");
+    }
     if aumid.is_some_and(|id| activate_app(&id)) {
         return;
     }
@@ -159,7 +162,7 @@ pub(super) unsafe fn open(path: &[u16]) {
     // cannot receive files dragged in from normal windows (UIPI), and PrtSc / Win+Shift+S (ms-screenclip:) do not work
     // when started elevated. With an argument and no explorer shell running, explorer.exe hands the target to its COM
     // host and does not become a shell or raise a taskbar.
-    if Command::new("explorer.exe").arg(&p).spawn().is_err() {
+    if winrust_common::settings::standalone() || Command::new("explorer.exe").arg(&p).spawn().is_err() {
         ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL);
     }
 }

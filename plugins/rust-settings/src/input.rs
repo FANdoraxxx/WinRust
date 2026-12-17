@@ -146,6 +146,10 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
                 a.apps = None; // read the programs again
             }
         });
+        if winrust_common::settings::standalone() {
+            let title = APP.with_borrow(|a| format!("{} — WinRust {}", a.pages[i].title, t!("Параметры", "Settings", zh: "设置", tw: "設定")));
+            SetWindowTextW(hwnd, wide(&title).as_ptr());
+        }
         match i {
             NET_PAGE => {
                 wifi::scan();
@@ -212,9 +216,10 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         }
                     }
                     Cmd::DefaultApps => {
-                        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-                        let (op, page) = (wide("open"), wide("ms-settings:defaultapps"));
-                        ShellExecuteW(null_mut(), op.as_ptr(), page.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                        // Route through the shared settings broker. In the independent session this
+                        // gives a clear unsupported-page message instead of silently trying the
+                        // Store Settings app (which cannot activate without Explorer).
+                        winrust_common::settings::open("ms-settings:defaultapps");
                     }
                     Cmd::EmptyBin => {
                         if ext::empty_bin(hwnd) {

@@ -158,12 +158,17 @@ pub(super) unsafe fn text_size(dc: HDC, f: HFONT, s: &str) -> (i32, i32) {
 /// The clock cell: the wider of the time and the date in the bar's own fonts (the ones it paints them with), with the
 /// same air on both sides, so a narrow clock ("9:05") and a wide date sit the same in it.
 pub(super) fn clock_w() -> i32 {
+    thread_local!(static WIDTH: Cell<(u64, i32)> = const { Cell::new((0, 0)) });
     unsafe {
         let [_, f_small, _, f_bold] = bar_fonts();
-        let dc = CreateCompatibleDC(null_mut());
         let (tm, dt) = clock_texts();
+        let key = paint::key_of((&tm, &dt, f_small as usize, f_bold as usize, SCALE.get().to_bits()));
+        let (prev, width) = WIDTH.get();
+        if key == prev && width > 0 { return width; }
+        let dc = CreateCompatibleDC(null_mut());
         let w = clock_cell_w(text_size(dc, f_bold, &tm).0, text_size(dc, f_small, &dt).0);
         DeleteDC(dc);
+        WIDTH.set((key, w));
         w
     }
 }

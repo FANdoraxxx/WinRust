@@ -304,9 +304,7 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         // when the bar announces itself (TaskbarCreated), so a restarted bar learns it too.
         if SKIP.with_borrow_mut(|s| taskband(s, wp, lp as HWND, |x| IsWindow(x) != 0)) {
             let bar = BAR.load(Relaxed) as HWND;
-            if !bar.is_null() && !WIN_DIRTY.replace(true) {
-                SetTimer(bar, 8, 30, None);
-            }
+            if !bar.is_null() { events::queue_buttons(bar, None); }
         }
         return 0;
     }
@@ -314,8 +312,10 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         let c = &*(lp as *const Cds);
         if c.dw == 1 && c.cb as usize >= TRAY_DATA && !c.p.is_null() {
             let changed = tray_msg(std::slice::from_raw_parts(c.p, c.cb as usize));
-            second::invalidate(); // the icons kept on the other monitors' bars
             if changed {
+                let flyout = TRAYFLY.get();
+                if IsWindowVisible(flyout) != 0 { InvalidateRect(flyout, null(), 0); }
+                second::invalidate_tray();
                 let bar = BAR.load(Relaxed) as HWND;
                 if !bar.is_null() { super::repaint_if_changed(bar, false); }
             }
@@ -388,9 +388,8 @@ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
 
 /// Indices into TAPPS of the icons kept on the bar; the rest live in the chevron flyout ("every icon" keeps none there).
 pub(crate) fn bar_idx() -> Vec<usize> {
-    let shown = SHOWN.with_borrow(|s| s.clone());
     let all = i18n::style::tray_all();
-    TAPPS.with_borrow(|t| t.iter().enumerate().filter(|(_, x)| !x.hidden && (all || shown.as_ref().is_some_and(|s| s.contains(&x.key)))).map(|(i, _)| i).collect())
+    SHOWN.with_borrow(|shown| TAPPS.with_borrow(|t| t.iter().enumerate().filter(|(_, x)| !x.hidden && (all || shown.as_ref().is_some_and(|s| s.contains(&x.key)))).map(|(i, _)| i).collect()))
 }
 
 /// Windows 11 keeps a "show on the taskbar" choice per icon (Settings, Personalization, Taskbar, other system tray icons):

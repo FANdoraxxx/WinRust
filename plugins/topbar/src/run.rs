@@ -92,6 +92,12 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
     if n >= 0 {
         let k = &*(l as *const KBDLLHOOKSTRUCT);
         let down0 = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
+        // On release only: never enqueue a poll for ordinary typing or the key-repeat stream.
+        if !down0 && matches!(k.vkCode as u16, VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CONTROL | VK_LCONTROL | VK_RCONTROL
+            | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN | VK_KANA | VK_KANJI | VK_CONVERT | VK_NONCONVERT) {
+            let bar = BAR.load(Relaxed) as HWND;
+            if !bar.is_null() { PostMessageW(bar, LANG_INPUT, 0, 0); }
+        }
         // without explorer nobody handles the volume keys, and Surface's power + volume-up arrives as an injected Win+PrtSc
         // (the injected events are skipped below, so these two are taken before that check)
         if !EXPLORER_UP.load(Relaxed) {
