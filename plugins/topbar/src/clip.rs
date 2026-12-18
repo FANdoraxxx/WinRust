@@ -1,6 +1,5 @@
-//! Win+Shift+S: the region clipper. The desktop is copied once, shown dimmed on a full-screen window, and the rectangle the
-//! user drags stays bright. On release that region goes to the clipboard and to Pictures\Screenshots (like PrtSc does);
-//! Esc or the right button cancels. It has its own thread and message loop, so a busy bar cannot stall it.
+//! Win+Shift+S: one frozen desktop, a DPI-aware toolbar and four capture modes.
+//! All session resources live on the clipper's thread until capture or cancel.
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
@@ -20,61 +19,143 @@ use windows_sys::Win32::{
 pub static DONE: Mutex<Option<String>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
+mod toolbar;
+#[cfg(test)]
+mod tests;
+use toolbar::{Tool, Toolbar};
+type Pt = (i32, i32);
+
+fn contains(r: RECT, (x, y): Pt) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn rect(a: Pt, b: Pt) -> RECT {
+    RECT { left: a.0.min(b.0), top: a.1.min(b.1), right: a.0.max(b.0), bottom: a.1.max(b.1) }
+}
+
 struct St {
     orig: HBITMAP,
     dim: HBITMAP,
-    w: i32,
-    h: i32,
-    tool: Tool,
-    hover: Option<Tool>,
-    from: Option<(i32, i32)>,
-    to: (i32, i32),
-    path: Vec<(i32, i32)>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tool {
-    Rect,
-    Free,
-    Window,
-    Full,
-}
-
-const TOOL_W: i32 = 48;
-const TOOL_H: i32 = 38;
-const TOOL_GAP: i32 = 4;
-const TOOL_PAD: i32 = 8;
-
-fn toolbar_rect(w: i32) -> RECT {
-    let width = TOOL_PAD * 2 + TOOL_W * 4 + TOOL_GAP * 3;
-    RECT { left: (w - width) / 2, top: 18, right: (w + width) / 2, bottom: 18 + TOOL_H + TOOL_PAD * 2 }
-}
-
-fn tool_rect(w: i32, tool: Tool) -> RECT {
-    let bar = toolbar_rect(w);
-    let i = match tool { Tool::Rect => 0, Tool::Free => 1, Tool::Window => 2, Tool::Full => 3 };
-    let left = bar.left + TOOL_PAD + i * (TOOL_W + TOOL_GAP);
-    RECT { left, top: bar.top + TOOL_PAD, right: left + TOOL_W, bottom: bar.top + TOOL_PAD + TOOL_H }
-}
-
-fn tool_at(w: i32, x: i32, y: i32) -> Option<Tool> {
-    [Tool::Rect, Tool::Free, Tool::Window, Tool::Full].into_iter().find(|&t| {
-        let r = tool_rect(w, t);
-        x >= r.left && x < r.right && y >= r.top && y < r.bottom
-    })
+    ui: Selection,
 }
 
 thread_local! {
     static ST: RefCell<Option<St>> = const { RefCell::new(None) };
 }
 
-/// The rectangle between two corners, whichever way it was dragged.
-fn rect(a: (i32, i32), b: (i32, i32)) -> RECT {
-    RECT { left: a.0.min(b.0), top: a.1.min(b.1), right: a.0.max(b.0), bottom: a.1.max(b.1) }
+struct Selection {
+    bounds: RECT,
+    bar: Toolbar,
+    tool: Tool,
+    hover: Option<Tool>,
+    pressed: Option<Tool>,
+    drag: Option<Pt>,
+    region: Option<RECT>,
+    path: Vec<POINT>,
+    windows: Vec<RECT>,
 }
 
-fn sel() -> Option<RECT> {
-    ST.with_borrow(|s| s.as_ref().and_then(|s| s.from.map(|f| rect(f, s.to))))
+enum Action { Stay, Cancel, Save(RECT) }
+
+impl Selection {
+    fn new(w: i32, h: i32, bar: Toolbar) -> Self {
+        Self {
+            bounds: rect((0, 0), (w, h)), bar, tool: Tool::Rect, hover: None, pressed: None,
+            drag: None, region: None, path: Vec::new(), windows: Vec::new(),
+        }
+    }
+
+    fn window(&self, pt: Pt) -> Option<RECT> {
+        self.windows.iter().copied().find(|r| contains(*r, pt))
+    }
+
+    fn down(&mut self, pt: Pt) {
+        self.pressed = self.bar.hit(pt);
+        if contains(self.bar.bounds, pt) { return; }
+        self.drag = Some(pt);
+        self.hover = None;
+        self.path.clear();
+        self.region = None;
+        self.motion(pt);
+    }
+
+    fn motion(&mut self, pt: Pt) {
+        if let Some(start) = self.drag {
+            let (x, y) = (pt.0.clamp(0, self.bounds.right), pt.1.clamp(0, self.bounds.bottom));
+            match self.tool {
+                Tool::Free => {
+                    if self.path.last().is_some_and(|p| (p.x, p.y) == (x, y)) { return; }
+                    self.path.push(POINT { x, y });
+                    let r = self.region.unwrap_or(rect(start, start));
+                    self.region = Some(RECT { left: r.left.min(x), top: r.top.min(y), right: r.right.max(x), bottom: r.bottom.max(y) });
+                }
+                Tool::Rect => self.region = Some(rect(start, (x, y))),
+                Tool::Window => self.region = self.window(pt),
+                _ => {}
+            }
+        } else {
+            self.hover = self.bar.hit(pt);
+            if self.tool == Tool::Window {
+                self.region = if contains(self.bar.bounds, pt) { None } else { self.window(pt) };
+            }
+        }
+    }
+
+    fn up(&mut self, pt: Pt) -> Action {
+        if let Some(button) = self.pressed.take() {
+            if self.bar.hit(pt) != Some(button) { return Action::Stay; }
+            match button {
+                Tool::Full => return Action::Save(self.bounds),
+                Tool::Close => return Action::Cancel,
+                _ => {
+                    self.tool = button;
+                    self.region = None;
+                    self.path.clear();
+                    return Action::Stay;
+                }
+            }
+        }
+        if self.drag.is_none() { return Action::Stay; }
+        self.motion(pt); // the last mouse move can be coalesced
+        self.drag = None;
+        if let Some(r) = self.region && r.right - r.left >= 3 && r.bottom - r.top >= 3
+            && (self.tool != Tool::Free || self.path.len() >= 3)
+        {
+            return Action::Save(r);
+        }
+        self.region = None;
+        self.path.clear();
+        Action::Stay
+    }
+}
+
+// One Z-ordered snapshot for the frozen screen. No WindowFromPoint on the overlay,
+// no cross-process rendering, and no system calls when moving over the same window.
+unsafe fn targets(overlay: HWND, bounds: RECT) -> Vec<RECT> {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+    unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
+        if h == (*(lp as *mut (HWND, Vec<RECT>))).0 || IsWindowVisible(h) == 0 || IsIconic(h) != 0 || h == GetShellWindow()
+            || GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0 { return 1; }
+        let mut cloaked = 0u32;
+        DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, (&mut cloaked as *mut u32).cast(), 4);
+        if cloaked != 0 { return 1; }
+        let mut r = RECT::default();
+        if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS as u32, (&mut r as *mut RECT).cast(), size_of::<RECT>() as u32) != 0
+            && GetWindowRect(h, &mut r) == 0 { return 1; }
+        (*(lp as *mut (HWND, Vec<RECT>))).1.push(r);
+        1
+    }
+    let mut origin = POINT::default();
+    ClientToScreen(overlay, &mut origin);
+    let mut data = (overlay, Vec::<RECT>::new());
+    EnumWindows(Some(collect), (&mut data as *mut (HWND, Vec<RECT>)) as isize);
+    let mut list = data.1;
+    list.retain_mut(|r| {
+        OffsetRect(r, -origin.x, -origin.y);
+        let src = *r;
+        IntersectRect(r, &src, &bounds) != 0 && r.right - r.left >= 3 && r.bottom - r.top >= 3
+    });
+    list
 }
 
 pub fn start() {
@@ -94,12 +175,20 @@ unsafe fn run() {
     if w <= 0 || h <= 0 {
         return;
     }
+    let ui = Selection::new(w, h, Toolbar::at_cursor(vx, vy));
     let scr = GetDC(null_mut());
+    if scr.is_null() { return; }
     let (mem, dd, one) = (CreateCompatibleDC(scr), CreateCompatibleDC(scr), CreateCompatibleDC(scr));
     let (orig, dim, black) = (CreateCompatibleBitmap(scr, w, h), CreateCompatibleBitmap(scr, w, h), CreateCompatibleBitmap(scr, 1, 1));
+    if [mem, dd, one, orig, dim, black].iter().any(|p| p.is_null()) {
+        for d in [mem, dd, one] { DeleteDC(d); }
+        for b in [orig, dim, black] { DeleteObject(b); }
+        ReleaseDC(null_mut(), scr);
+        return;
+    }
     let (o1, o2, o3) = (SelectObject(mem, orig), SelectObject(dd, dim), SelectObject(one, black));
-    BitBlt(mem, 0, 0, w, h, scr, vx, vy, SRCCOPY | 0x4000_0000); // CAPTUREBLT: layered windows too
-    BitBlt(dd, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    let captured = BitBlt(mem, 0, 0, w, h, scr, vx, vy, SRCCOPY | 0x4000_0000); // CAPTUREBLT: layered windows too
+    let copied = BitBlt(dd, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     PatBlt(one, 0, 0, 1, 1, BLACKNESS);
     AlphaBlend(dd, 0, 0, w, h, one, 0, 0, 1, 1, BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 110, AlphaFormat: 0 });
     SelectObject(mem, o1);
@@ -110,7 +199,12 @@ unsafe fn run() {
     }
     DeleteObject(black);
     ReleaseDC(null_mut(), scr);
-    ST.set(Some(St { orig, dim, w, h, tool: Tool::Rect, hover: None, from: None, to: (0, 0), path: Vec::new() }));
+    if captured == 0 || copied == 0 {
+        DeleteObject(orig);
+        DeleteObject(dim);
+        return;
+    }
+    ST.set(Some(St { orig, dim, ui }));
 
     let (cls, hi) = (super::wide("WinRustClip"), GetModuleHandleW(null()));
     let mut wc: WNDCLASSW = std::mem::zeroed();
@@ -119,8 +213,10 @@ unsafe fn run() {
     wc.hCursor = LoadCursorW(null_mut(), IDC_CROSS);
     wc.lpszClassName = cls.as_ptr();
     RegisterClassW(&wc); // 0 when it exists already (a second clip): fine
-    let hw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, cls.as_ptr(), null(), WS_POPUP | WS_VISIBLE, vx, vy, w, h, null_mut(), null_mut(), hi, null());
+    let hw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, cls.as_ptr(), null(), WS_POPUP, vx, vy, w, h, null_mut(), null_mut(), hi, null());
     if !hw.is_null() {
+        // Windows may adjust a new popup at a DPI boundary; enforce the physical virtual rectangle.
+        SetWindowPos(hw, HWND_TOPMOST, vx, vy, w, h, SWP_SHOWWINDOW);
         super::force_fg(hw);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
@@ -134,210 +230,163 @@ unsafe fn run() {
 }
 
 unsafe fn paint(hw: HWND) {
-    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-    let wdc = BeginPaint(hw, &mut ps);
+    let mut ps = PAINTSTRUCT::default();
+    let dc = BeginPaint(hw, &mut ps);
     let p = ps.rcPaint;
-    // off screen first: the selection flashed dark before it was drawn bright again (#224)
-    let (hdc, back) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, (p.right - p.left).max(1), (p.bottom - p.top).max(1)));
-    let old_back = SelectObject(hdc, back);
-    SetWindowOrgEx(hdc, p.left, p.top, null_mut());
-    let mem = CreateCompatibleDC(hdc);
-    let (dim, orig) = ST.with_borrow(|s| s.as_ref().map(|s| (s.dim, s.orig))).unwrap_or((null_mut(), null_mut()));
-    let old = SelectObject(mem, dim);
-    BitBlt(hdc, p.left, p.top, p.right - p.left, p.bottom - p.top, mem, p.left, p.top, SRCCOPY);
-    if let Some(r) = sel() {
-        // the bright part: the selection within the dirty area
-        let (l, t, rr, b) = (r.left.max(p.left), r.top.max(p.top), r.right.min(p.right), r.bottom.min(p.bottom));
-        SelectObject(mem, orig);
-        if rr > l && b > t {
-            BitBlt(hdc, l, t, rr - l, b - t, mem, l, t, SRCCOPY);
+    ST.with_borrow(|state| {
+        let Some(s) = state else { return };
+        let ui = &s.ui;
+        let mem = CreateCompatibleDC(dc);
+        let old = SelectObject(mem, s.dim);
+        let copy = |r: RECT| BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, r.left, r.top, SRCCOPY);
+        if let Some(r) = ui.region && ui.tool != Tool::Free {
+            // Draw disjoint bright/dark pixels. No full-screen scratch bitmap on mouse moves.
+            let saved = SaveDC(dc);
+            if saved != 0 {
+                ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
+                copy(p);
+                RestoreDC(dc, saved);
+            } else { copy(p); }
+            let mut area = RECT::default();
+            if IntersectRect(&mut area, &r, &p) != 0 {
+                SelectObject(mem, s.orig);
+                copy(area);
+            }
+            FrameRect(dc, &r, GetStockObject(WHITE_BRUSH) as HBRUSH);
+        } else {
+            copy(p);
+            if ui.path.len() > 1 {
+                let pen = SelectObject(dc, GetStockObject(WHITE_PEN));
+                Polyline(dc, ui.path.as_ptr(), ui.path.len() as i32);
+                SelectObject(dc, pen);
+            }
         }
-        FrameRect(hdc, &RECT { left: r.left - 1, top: r.top - 1, right: r.right + 1, bottom: r.bottom + 1 }, GetStockObject(WHITE_BRUSH) as HBRUSH);
-    }
-    // The toolbar is drawn into the same already-dimmed surface: no child windows,
-    // timers, compositor effects or extra processes are needed while the clipper is idle.
-    if let Some((tool, hover, width)) = ST.with_borrow(|s| s.as_ref().map(|s| (s.tool, s.hover, s.w))) {
-        let bar = toolbar_rect(width);
-        let shadow = CreateSolidBrush(rgb(0, 0, 0));
-        let old_shadow = SelectObject(hdc, shadow);
-        RoundRect(hdc, bar.left + 2, bar.top + 2, bar.right + 2, bar.bottom + 2, 12, 12);
-        SelectObject(hdc, old_shadow);
-        DeleteObject(shadow);
-        let panel = CreateSolidBrush(rgb(32, 32, 32));
-        let old_brush = SelectObject(hdc, panel);
-        RoundRect(hdc, bar.left, bar.top, bar.right, bar.bottom, 12, 12);
-        SelectObject(hdc, old_brush);
-        DeleteObject(panel);
-        for t in [Tool::Rect, Tool::Free, Tool::Window, Tool::Full] {
-            let r = tool_rect(width, t);
-            let selected = t == tool;
-            let hovered = hover == Some(t);
-            let brush = CreateSolidBrush(if selected { rgb(70, 70, 70) } else if hovered { rgb(55, 55, 55) } else { rgb(32, 32, 32) });
-            let old = SelectObject(hdc, brush);
-            RoundRect(hdc, r.left, r.top, r.right, r.bottom, 8, 8);
-            SelectObject(hdc, old);
-            DeleteObject(brush);
-            draw_icon(hdc, r, t, rgb(245, 245, 245));
+        SelectObject(mem, old);
+        DeleteDC(mem);
+        if ui.drag.is_none() && RectVisible(dc, &ui.bar.bounds) != 0 {
+            ui.bar.draw(dc, ui.tool, ui.hover);
         }
-    }
-    SelectObject(mem, old);
-    DeleteDC(mem);
-    BitBlt(wdc, p.left, p.top, p.right - p.left, p.bottom - p.top, hdc, p.left, p.top, SRCCOPY);
-    SelectObject(hdc, old_back);
-    DeleteObject(back);
-    DeleteDC(hdc);
+    });
     EndPaint(hw, &ps);
 }
 
-const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    r as u32 | ((g as u32) << 8) | ((b as u32) << 16)
+fn coords(r: RECT) -> [i32; 4] { [r.left, r.top, r.right, r.bottom] }
+
+unsafe fn input(hw: HWND, msg: u32, pt: Pt) -> Action {
+    // Enumerate outside the mutable borrow: DWM/User32 calls may re-enter the window procedure.
+    let windows = if msg == WM_LBUTTONUP {
+        ST.with_borrow(|s| s.as_ref().and_then(|s| (s.ui.pressed == Some(Tool::Window)
+            && s.ui.bar.hit(pt) == Some(Tool::Window) && s.ui.windows.is_empty()).then_some(s.ui.bounds)))
+            .map(|bounds| targets(hw, bounds))
+    } else { None };
+    ST.with_borrow_mut(|state| {
+        let Some(s) = state else { return Action::Cancel };
+        let ui = &mut s.ui;
+        if let Some(windows) = windows { ui.windows = windows; }
+        let old = ui.region;
+        let button = (ui.hover, ui.tool, ui.drag.is_some());
+        let prev = ui.path.last().copied();
+        let action = match msg {
+            WM_LBUTTONDOWN => { ui.down(pt); Action::Stay }
+            WM_LBUTTONUP => ui.up(pt),
+            _ => { ui.motion(pt); Action::Stay }
+        };
+        if !matches!(action, Action::Stay) { return action; }
+        let dirty = |r: RECT| { InvalidateRect(hw, &r, 0); };
+        if button != (ui.hover, ui.tool, ui.drag.is_some()) { dirty(ui.bar.bounds); }
+        if ui.tool == Tool::Free && ui.drag.is_some() {
+            if let (Some(a), Some(b)) = (prev, ui.path.last()) {
+                let mut edge = rect((a.x, a.y), (b.x, b.y));
+                InflateRect(&mut edge, 2, 2);
+                dirty(edge);
+            }
+        } else if old.map(coords) != ui.region.map(coords) {
+            // Only the strips outside the common interior need a repaint.
+            let mut inner = RECT::default();
+            if let (Some(a), Some(b)) = (old, ui.region)
+                && IntersectRect(&mut inner, &a, &b) != 0 && InflateRect(&mut inner, -1, -1) != 0
+                && IsRectEmpty(&inner) == 0
+            {
+                for r in [a, b] {
+                    dirty(RECT { bottom: inner.top, ..r });
+                    dirty(RECT { top: inner.bottom, ..r });
+                    dirty(RECT { right: inner.left, top: inner.top, bottom: inner.bottom, ..r });
+                    dirty(RECT { left: inner.right, top: inner.top, bottom: inner.bottom, ..r });
+                }
+            } else {
+                if let Some(r) = old { dirty(r); }
+                if let Some(r) = ui.region { dirty(r); }
+            }
+        }
+        action
+    })
 }
 
-unsafe fn draw_icon(hdc: HDC, r: RECT, tool: Tool, color: COLORREF) {
-    let pen = CreatePen(PS_SOLID, 2, color);
-    let old = SelectObject(hdc, pen);
-    let cx = (r.left + r.right) / 2;
-    let cy = (r.top + r.bottom) / 2;
-    match tool {
-        Tool::Rect => {
-            Rectangle(hdc, cx - 9, cy - 7, cx + 9, cy + 7);
-        }
-        Tool::Free => {
-            MoveToEx(hdc, cx - 10, cy + 5, null_mut());
-            LineTo(hdc, cx - 5, cy - 6);
-            LineTo(hdc, cx + 2, cy + 5);
-            LineTo(hdc, cx + 10, cy - 5);
-        }
-        Tool::Window => {
-            Rectangle(hdc, cx - 9, cy - 6, cx + 8, cy + 8);
-            MoveToEx(hdc, cx - 5, cy - 9, null_mut());
-            LineTo(hdc, cx + 11, cy - 9);
-            LineTo(hdc, cx + 11, cy + 5);
-        }
-        Tool::Full => {
-            MoveToEx(hdc, cx - 10, cy - 4, null_mut()); LineTo(hdc, cx - 10, cy - 10); LineTo(hdc, cx - 4, cy - 10);
-            MoveToEx(hdc, cx + 4, cy - 10, null_mut()); LineTo(hdc, cx + 10, cy - 10); LineTo(hdc, cx + 10, cy - 4);
-            MoveToEx(hdc, cx - 10, cy + 4, null_mut()); LineTo(hdc, cx - 10, cy + 10); LineTo(hdc, cx - 4, cy + 10);
-            MoveToEx(hdc, cx + 4, cy + 10, null_mut()); LineTo(hdc, cx + 10, cy + 10); LineTo(hdc, cx + 10, cy + 4);
-        }
-    }
-    SelectObject(hdc, old);
-    DeleteObject(pen);
-}
-
-/// Repaint what the selection covered before and covers now.
-unsafe fn dirty(hw: HWND, before: Option<RECT>) {
-    let now = sel();
-    let r = match (before, now) {
-        (Some(a), Some(b)) => RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) },
-        (Some(a), None) | (None, Some(a)) => a,
-        _ => return,
-    };
-    InvalidateRect(hw, &RECT { left: r.left - 3, top: r.top - 3, right: r.right + 3, bottom: r.bottom + 3 }, 0);
-}
-
-/// Cuts the selected region out of the desktop copy and hands it on.
-unsafe fn finish(hw: HWND) {
-    let (r, orig) = match (sel(), ST.with_borrow(|s| s.as_ref().map(|s| s.orig))) {
-        (Some(r), Some(o)) => (r, o),
-        _ => return DestroyWindow_(hw),
-    };
-    let (rw, rh) = (r.right - r.left, r.bottom - r.top);
-    if rw < 3 || rh < 3 {
-        return DestroyWindow_(hw); // a click, not a drag
-    }
+// Copy from the unmodified frozen bitmap. A lasso uses the entire path, with white
+// outside the polygon. A failed or empty mask must never export the bounding box.
+unsafe fn crop(orig: HBITMAP, r: RECT, path: &[POINT]) -> HBITMAP {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
     let scr = GetDC(null_mut());
+    if scr.is_null() { return null_mut(); }
     let (src, dst) = (CreateCompatibleDC(scr), CreateCompatibleDC(scr));
-    let piece = CreateCompatibleBitmap(scr, rw, rh);
-    let (o1, o2) = (SelectObject(src, orig), SelectObject(dst, piece));
-    BitBlt(dst, 0, 0, rw, rh, src, r.left, r.top, SRCCOPY);
-    SelectObject(src, o1);
-    SelectObject(dst, o2);
+    let piece = CreateCompatibleBitmap(scr, w, h);
+    ReleaseDC(null_mut(), scr);
+    let valid = !orig.is_null() && !piece.is_null() && !src.is_null() && !dst.is_null()
+        && !SelectObject(src, orig).is_null() && !SelectObject(dst, piece).is_null();
+    let masked = valid && (path.is_empty() || {
+        let mask = CreatePolygonRgn(path.as_ptr(), path.len() as i32, ALTERNATE);
+        let ok = !mask.is_null() && OffsetRgn(mask, -r.left, -r.top) > NULLREGION
+            && PatBlt(dst, 0, 0, w, h, WHITENESS) != 0 && SelectClipRgn(dst, mask) > NULLREGION;
+        if !mask.is_null() { DeleteObject(mask); }
+        ok
+    });
+    let ok = masked && BitBlt(dst, 0, 0, w, h, src, r.left, r.top, SRCCOPY) != 0;
     DeleteDC(src);
     DeleteDC(dst);
-    ReleaseDC(null_mut(), scr);
-    DestroyWindow_(hw); // the dimmed screen goes first; saving takes a moment
-    if let Some(name) = super::save_bitmap(piece) {
-        if let Ok(mut d) = DONE.lock() {
-            *d = Some(name);
-        }
-        PostMessageW(super::BAR.load(Relaxed) as HWND, super::SNIP, 2, 0);
-    }
+    if ok { piece } else { DeleteObject(piece); null_mut() }
 }
 
-#[allow(non_snake_case)]
-unsafe fn DestroyWindow_(hw: HWND) {
+unsafe fn finish(hw: HWND, r: RECT) {
+    let piece = ST.with_borrow(|s| s.as_ref().map_or(null_mut(), |s| crop(s.orig, r, &s.ui.path)));
     DestroyWindow(hw);
+    if !piece.is_null() && let Some(name) = super::save_bitmap(piece) {
+        if let Ok(mut d) = DONE.lock() { *d = Some(name); }
+        PostMessageW(super::BAR.load(Relaxed) as HWND, super::SNIP, 2, 0);
+    }
 }
 
 unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let pt = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
     match msg {
         WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            paint(hw);
-            0
+        WM_PAINT => { paint(hw); 0 }
+        WM_SETCURSOR => {
+            let mut p = POINT::default();
+            GetCursorPos(&mut p);
+            ScreenToClient(hw, &mut p);
+            let arrow = ST.with_borrow(|s| s.as_ref().is_some_and(|s| s.ui.drag.is_none()
+                && (s.ui.tool == Tool::Window || contains(s.ui.bar.bounds, (p.x, p.y)))));
+            SetCursor(LoadCursorW(null_mut(), if arrow { IDC_ARROW } else { IDC_CROSS }));
+            1
         }
-        WM_LBUTTONDOWN => {
-            if let Some(tool) = ST.with_borrow(|s| s.as_ref().and_then(|s| tool_at(s.w, pt.0, pt.1))) {
-                if tool == Tool::Full {
-                    ST.with_borrow_mut(|s| if let Some(s) = s { s.from = Some((0, 0)); s.to = (s.w, s.h); });
-                    finish(hw);
-                } else {
-                    ST.with_borrow_mut(|s| if let Some(s) = s { s.tool = tool; s.from = None; s.path.clear(); });
-                    InvalidateRect(hw, null(), 0);
-                }
-                return 0;
+        WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP => {
+            if msg == WM_LBUTTONDOWN { SetCapture(hw); }
+            let action = input(hw, msg, pt);
+            if msg == WM_LBUTTONUP && GetCapture() == hw { ReleaseCapture(); }
+            match action {
+                Action::Stay => {}
+                Action::Cancel => { DestroyWindow(hw); }
+                Action::Save(r) => finish(hw, r),
             }
-            ST.with_borrow_mut(|s| {
-                if let Some(s) = s {
-                    s.from = Some(pt);
-                    s.to = pt;
-                    s.path.clear();
-                    s.path.push(pt);
-                }
-            });
-            SetCapture(hw);
             0
         }
-        WM_MOUSEMOVE => {
-            let toolbar_hover = ST.with_borrow(|s| s.as_ref().and_then(|s| tool_at(s.w, pt.0, pt.1)));
-            let hover_changed = ST.with_borrow_mut(|s| s.as_mut().is_some_and(|s| {
-                if s.hover != toolbar_hover { s.hover = toolbar_hover; true } else { false }
-            }));
-            if wp & 1 != 0 && sel().is_some() { // MK_LBUTTON
-                let before = sel();
-                ST.with_borrow_mut(|s| {
-                    if let Some(s) = s {
-                        s.to = (pt.0.clamp(0, s.w), pt.1.clamp(0, s.h));
-                        if s.tool == Tool::Free { s.path.push(s.to); }
-                    }
-                });
-                dirty(hw, before);
-            }
-            if hover_changed { InvalidateRect(hw, null(), 0); }
-            0
-        }
-        WM_LBUTTONUP => {
-            ReleaseCapture();
-            // A toolbar button changes the tool but does not start a selection;
-            // do not let its mouse-up be interpreted as a zero-sized capture.
-            if sel().is_none() { return 0; }
-            finish(hw);
-            0
-        }
-        WM_RBUTTONDOWN => {
+        WM_CAPTURECHANGED if ST.with_borrow(|s| s.as_ref().is_some_and(|s| s.ui.drag.is_some() || s.ui.pressed.is_some())) => {
             DestroyWindow(hw);
             0
         }
-        WM_KEYDOWN if wp == VK_ESCAPE as usize => {
-            DestroyWindow(hw);
-            0
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            0
-        }
+        WM_RBUTTONDOWN | WM_DISPLAYCHANGE | WM_CANCELMODE => { DestroyWindow(hw); 0 }
+        WM_KEYDOWN if wp == VK_ESCAPE as usize => { DestroyWindow(hw); 0 }
+        WM_DESTROY => { PostQuitMessage(0); 0 }
         _ => DefWindowProcW(hw, msg, wp, lp),
     }
 }

@@ -71,5 +71,23 @@ pub(crate) fn win10_preview() {
         });
         let [font, small, glyph, _] = bar_fonts();
         render(&out, "Start.png", 620, 640, |dc| paint(dc, 620, 640, font, small, glyph));
+        SEARCH_PAGE.set(true);
+        home::MODE.set(home::NAME);
+        FILTER_CACHE.set(None);
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            SCALE.set(scale);
+            let mut hits = 0;
+            for (rc, act) in crate::fly::rects(Kind::Start) {
+                if matches!(act, Act::HomeOrder(_)) {
+                    assert!(act_at(Kind::Start, (rc.left + rc.right)/2, (rc.top + rc.bottom)/2).is_some_and(|(_, a)| a == act));
+                    assert!(rc.bottom < sc(list_y()));
+                    hits += 1;
+                }
+            }
+            assert_eq!(hits, 3);
+        }
+        SCALE.set(1.0);
+        let (w,h) = size(Kind::Start);
+        render(&out, "Search.png", w, h, |dc| draw::preview_search(dc, w, h, [font,small,glyph]));
     }
 }

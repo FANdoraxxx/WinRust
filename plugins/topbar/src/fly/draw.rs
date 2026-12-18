@@ -2,6 +2,11 @@
 //! (split out of fly.rs; shares its items through `super::*`).
 
 mod pages;
+#[cfg(any(test, feature = "theme-preview"))]
+pub(super) unsafe fn preview_search(dc: HDC, w: i32, h: i32, fonts: [HFONT; 3]) {
+    fill(dc, r(0, 0, w, h), pal().bg, 0);
+    pages::paint_start(dc, Kind::Start, w, h, fonts[0], fonts[1], fonts[2]);
+}
 use pages::*;
 use super::*;
 

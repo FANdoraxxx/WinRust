@@ -16,6 +16,7 @@ pub mod desktop;
 pub mod eco;
 pub mod fg;
 pub mod files;
+pub mod search_home;
 pub mod journal;
 pub mod launch;
 pub mod mem;
@@ -67,12 +68,19 @@ pub fn file_manager() -> Option<PathBuf> {
 
 /// Redirect Windows Explorer entry points only while the replacement is enabled.
 pub fn replacement_file_manager() -> Option<PathBuf> {
+    if settings::standalone() { return files::bundled(); }
     (reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1)).then(file_manager).flatten()
 }
 
 /// "Show in folder": opens `path`'s folder with the file selected in the installed rust-explorer, else in Windows Explorer.
 pub fn reveal(path: &str) {
     use std::{os::windows::process::CommandExt, process::Command};
+    let target = files::Target::Select(path.to_string());
+    if target.external() { return; }
+    if settings::standalone() {
+        if let Some(rx) = files::bundled() { target.launch(&rx, false); }
+        return;
+    }
     let _ = match file_manager() {
         Some(rx) => Command::new(rx).raw_arg(format!("/select,\"{path}\"")).spawn(),
         None => Command::new("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn(),
@@ -88,7 +96,8 @@ pub fn is_this_pc_address(address: &str) -> bool {
 
 /// Open the supported This PC address in the active replacement; leave other addresses alone.
 pub fn open_this_pc(address: &str) -> bool {
-    is_this_pc_address(address) && replacement_file_manager().is_some_and(|exe| launch::executable_args(&exe, &[THIS_PC]))
+    is_this_pc_address(address) && (files::Target::Default.external()
+        || replacement_file_manager().is_some_and(|exe| launch::executable_args(&exe, &[THIS_PC])))
 }
 
 /// The UI languages. The Windows display language by default (English if untranslated); the choice lives in %ProgramData%\WinRust\lang.txt.

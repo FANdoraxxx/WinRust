@@ -49,6 +49,10 @@ pub(crate) unsafe fn win_title(w: HWND) -> String {
 
 pub(crate) fn set_opt(o: Opt, v: u32) {
     opt_vals()[o as usize].store(v, Relaxed);
+    if matches!(o, Opt::NoSnip) {
+        let bar = BAR.load(Relaxed) as HWND;
+        if !bar.is_null() { unsafe { PostMessageW(bar, run::SYNC_HOTKEY, 0, 0); } }
+    }
     let f = appdata_file(OPTS[o as usize].1);
     let _ = if v == 0 { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
 }

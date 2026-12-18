@@ -2,6 +2,7 @@
 // (+ brightness), calendar. One popup window; what it shows depends on `Kind`.
 mod appicons;
 mod start;
+mod home;
 pub(crate) mod start10;
 mod radio;
 mod calendar;
@@ -58,6 +59,7 @@ enum Act {
     NoteOpen(u32), // read it in full (#339)
     NoteClear,
     App(usize), // index into the filtered list
+    HomeOrder(u8),
     PinnedTile(usize), // same launch target, independent hover/hit area
     PowerList,
     ExpandRail,
@@ -481,6 +483,13 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             if crate::opt(crate::Opt::NoStore) == 0 {
                 v.push((r(20, 66, w - 20, 118), Act::Store));
             }
+            if home::active() {
+                let y = list_y() - 38;
+                for i in 0..3 {
+                    let x = |n| 16 + (w - 32) * n / 3;
+                    v.push((r(x(i), y, x(i+1) - 4, y + 32), Act::HomeOrder(i as u8)));
+                }
+            }
             v.extend((0..4u8).map(|i| (r(w - 16 - 4 * 44 + 44 * i as i32, h - 52, w - 16 - 4 * 44 + 44 * (i as i32 + 1) - 4, h - 12), Act::Power(i))));
             v.push((r(w - 58, 24, w - 26, 52), Act::Keyboard)); // inside the search field, at its right end
             v
@@ -506,6 +515,7 @@ pub fn init(hi: HINSTANCE) {
 /// One row of a menu flyout: a label (with a window's icon when it stands for a window), a dim keyboard hint on the right,
 /// a dot when it is the current choice, red when it destroys something, a separator line above it when `sep`.
 pub struct MItem {
+    pub preview: Option<crate::hist::image::Preview>,
     pub icon: HICON,
     pub label: String,
     pub hint: std::borrow::Cow<'static, str>,
@@ -517,7 +527,7 @@ pub struct MItem {
 
 impl MItem {
     pub fn new(label: impl Into<String>) -> Self {
-        MItem { icon: null_mut(), label: label.into(), hint: "".into(), on: false, danger: false, sep: false, close: false }
+        MItem { preview: None, icon: null_mut(), label: label.into(), hint: "".into(), on: false, danger: false, sep: false, close: false }
     }
     pub fn closable(mut self) -> Self {
         self.close = true;
@@ -718,6 +728,7 @@ fn toggle_inner(k: Kind, search: bool) {
         HV.with_borrow_mut(|m| m.retain(|k, _| *k < 1_000_000)); // flyout keys are >= 1_000_000: no stale glow from the last panel
         CTX.set(None);
         start10::SEARCH_PAGE.set(search);
+        if k == Kind::Start { home::load(); }
         start10::POWER_LIST.set(false);
         start10::EXPANDED.set(false);
         QUERY.set(String::new());
@@ -946,6 +957,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             open(&wide(u));
             close();
         }
+        Act::HomeOrder(mode) => home::select(mode),
         Act::Keyboard => touch_keyboard(), // the panel stays open: the keys go to its search field
         Act::Store => {
             if open_store() {

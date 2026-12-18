@@ -3,6 +3,18 @@
 
 use super::*;
 
+pub(super) fn hand_off() -> bool {
+    use winrust_common::files::Target;
+    if winrust_common::files::arke().is_none() { return false; }
+    let (folder, selected) = start_target();
+    let home = env::args().skip(1).all(|arg| arg == "--new-window" || is_this_pc_address(&arg));
+    let target = if home { Target::Default }
+        else if let Some(file) = selected { Target::Select(folder.join(file).to_string_lossy().into_owned()) }
+        else if folder.is_dir() { Target::Directory(folder.to_string_lossy().into_owned()) }
+        else { return false };
+    target.external()
+}
+
 /// Command line -> (folder to open, file to select there). Understands `/select,"C:\a\b.txt"` (what browsers and other
 /// apps pass for "show in folder"), a plain folder, or a plain file path (its folder, file selected).
 pub(super) fn start_target() -> (PathBuf, Option<String>) {

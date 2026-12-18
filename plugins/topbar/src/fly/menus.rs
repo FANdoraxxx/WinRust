@@ -160,12 +160,14 @@ pub(super) unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
             AppendMenuW(m, MF_STRING, id, wide(label).as_ptr());
         }
     }
+    if start10::SEARCH_PAGE.get() { home::append(m, &path); }
     let mut pt = POINT { x, y };
     ClientToScreen(hw, &mut pt);
     let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hw, null());
     DestroyMenu(m);
     match cmd {
         1 => _ = launch(i),
+        10..=14 => return home::change(&path, cmd),
         2 => {
             ShellExecuteW(null_mut(), wide("runas").as_ptr(), lnk.as_ptr(), null(), null(), SW_SHOWNORMAL);
         }

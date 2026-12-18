@@ -210,6 +210,19 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         say(t!("Очистка…", "Cleaning…", ja: "クリーンアップ中…", pt: "Limpando…", zh: "正在清理…", es: "Limpiando…", de: "Bereinigung läuft …", fr: "Nettoyage…", tr: "Temizleniyor…", tw: "正在清理…").into());
                         ext::clean_temp(note);
                     }
+                    Cmd::FileManager => {
+                        if let Some(saved) = sys::select_manager(hwnd) {
+                            if saved {
+                                let row = rows::file_manager_row();
+                                APP.with_borrow_mut(|a| {
+                                    if let Some(slot) = a.pages.iter_mut().flat_map(|p| p.rows.iter_mut())
+                                        .find(|r| matches!(r, Row::Item(_, _, Cmd::FileManager))) { *slot = row; }
+                                });
+                            } else {
+                                say(t!("Выберите arke.exe", "Select a valid arke.exe", zh: "未更改，请选择有效的 arke.exe").into());
+                            }
+                        }
+                    }
                     Cmd::Wallpaper => {
                         if sys::pick_wallpaper(hwnd).is_ok() {
                             say(t!("Обои изменены", "Wallpaper changed", ja: "壁紙を変更しました", pt: "Plano de fundo alterado", es: "Fondo de pantalla cambiado", de: "Hintergrundbild geändert", fr: "Fond d’écran modifié", tr: "Duvar kâğıdı değiştirildi", tw: "桌布已變更").into());

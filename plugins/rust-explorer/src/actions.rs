@@ -107,8 +107,34 @@ pub(super) fn real_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     }
 }
 
+/// Only folder shortcuts belong to the selected manager. Never run a link's arguments ourselves.
+fn folder_shortcut(path: &std::path::Path) -> Option<winrust_common::files::Target> {
+    use windows::{core::{Interface, PCWSTR}, Win32::{System::Com::*, UI::Shell::{IShellLinkW, ShellLink}}};
+    use winrust_common::files::{Target, windows_explorer};
+    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk")) { return None; }
+    winrust_common::files::arke()?;
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        link.cast::<IPersistFile>().ok()?.Load(PCWSTR(w(&path.to_string_lossy()).as_ptr()), STGM(0)).ok()?;
+        let mut buf = vec![0u16; 32768];
+        let value = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&n| n == 0).unwrap_or(b.len())]);
+        link.GetPath(&mut buf, ptr::null_mut(), 0).ok()?;
+        let target = value(&buf);
+        if target.is_empty() { return None; }
+        buf.fill(0);
+        link.GetArguments(&mut buf).ok()?;
+        let args = value(&buf);
+        if windows_explorer(&target) || winrust_common::files::bundled().is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&target)) {
+            return Target::explorer_args(&args);
+        }
+        if !args.is_empty() { return None; }
+        Target::directory(&target)
+    }
+}
+
 /// Enter / double click on a row.
 pub(super) unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
+    if desk() && !is_dir && folder_shortcut(&p).is_some_and(|t| t.external()) { return; }
     // a file inside a zip: a real copy in the temp folder first
     let p = match zip_names(std::slice::from_ref(&p)) {
         Some((arc, names)) if !is_dir => match materialize(&arc, &names) {
@@ -118,7 +144,11 @@ pub(super) unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
         _ => p,
     };
     if is_bin(&p) { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg("--bin").spawn(); }
-    else if is_dir && desk() { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg(p).spawn(); }
+    else if is_dir && desk() {
+        if !winrust_common::files::Target::Directory(p.to_string_lossy().into_owned()).external() {
+            let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg(p).spawn();
+        }
+    }
     else if is_dir { load(h, p) }
     else if sh::is_portable(&p) { let _ = sh::open_portable(h, &p); } // a file on a phone: the shell copies it out and opens it
     else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) && p.is_file() { load(h, p) } // a zip opens like a folder; "Extract here" is in its menu
@@ -127,7 +157,8 @@ pub(super) unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
         // like Explorer: the exe starts in its own folder (games look for files next to it)
         let dir = p.parent().map(|d| w(&d.to_string_lossy()));
         let before = sh::top_windows();
-        unsafe { ShellExecuteW(h, ptr::null(), w(&p.to_string_lossy()).as_ptr(), ptr::null(), dir.as_ref().map_or(ptr::null(), |d| d.as_ptr()), SW_SHOWNORMAL) };
+        let opened = unsafe { ShellExecuteW(h, ptr::null(), w(&p.to_string_lossy()).as_ptr(), ptr::null(), dir.as_ref().map_or(ptr::null(), |d| d.as_ptr()), SW_SHOWNORMAL) };
+        if desk() && opened as isize > 32 { winrust_common::search_home::launched(&p.to_string_lossy()); }
         // an unassociated file makes Windows show its "How do you want to open this file?" chooser, which lands partly off
         // screen without Explorer as the shell (#191): pull it back in, as the context menu's own dialogs already are
         sh::keep_on_screen(before);

@@ -86,6 +86,42 @@ pub fn wallpaper_name() -> String {
 }
 
 /// Lets the user pick a picture and sets it as the wallpaper. Err(()) when cancelled or refused.
+pub fn select_manager(owner: HWND) -> Option<bool> {
+    use self::wide as w;
+    use windows_sys::Win32::UI::{Controls::Dialogs::*, WindowsAndMessaging::*};
+    use winrust_common::{files, proc};
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() { return None; }
+    let enabled = files::arke();
+    let detected = enabled.clone().or_else(|| proc::pids("arke.exe").into_iter().find_map(proc::exe_path).map(std::path::PathBuf::from));
+    let choice = unsafe {
+        let mut pt = std::mem::zeroed();
+        GetCursorPos(&mut pt);
+        let check = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
+        AppendMenuW(menu, check(enabled.is_none()), 1, w("Rust Explorer").as_ptr());
+        if detected.is_some() { AppendMenuW(menu, check(enabled.is_some()), 2, w("Arke").as_ptr()); }
+        AppendMenuW(menu, MF_STRING, 3, w(winrust_common::t!("Выбрать arke.exe…", "Browse for arke.exe…", zh: "选择 arke.exe…")).as_ptr());
+        let choice = TrackPopupMenu(menu, TPM_RETURNCMD, pt.x, pt.y, 0, owner, std::ptr::null());
+        DestroyMenu(menu);
+        choice
+    };
+    match choice {
+        1 => Some(files::choose_arke(None)),
+        2 => Some(files::choose_arke(Some(&detected?))),
+        3 => {
+            let mut file = [0u16; 1024];
+            let filter = w("Arke\0arke.exe\0");
+            let mut ofn = OPENFILENAMEW { lStructSize: size_of::<OPENFILENAMEW>() as _, hwndOwner: owner,
+                lpstrFilter: filter.as_ptr(), lpstrFile: file.as_mut_ptr(), nMaxFile: file.len() as _,
+                Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR, ..Default::default() };
+            if unsafe { GetOpenFileNameW(&mut ofn) } == 0 { return None; }
+            let p = String::from_utf16_lossy(&file[..file.iter().position(|&c| c == 0)?]);
+            Some(files::choose_arke(Some(std::path::Path::new(&p))))
+        }
+        _ => None,
+    }
+}
+
 pub fn pick_wallpaper(owner: HWND) -> Result<(), ()> {
     use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
     let mut file = [0u16; 1024];

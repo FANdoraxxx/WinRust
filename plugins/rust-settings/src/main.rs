@@ -139,6 +139,7 @@ enum Cmd {
     InstallPicked,
     PickUpdate(String),
     Wallpaper,
+    FileManager,
     DefaultApps,
 }
 

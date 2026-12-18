@@ -16,6 +16,8 @@ pub(super) fn place_desk_list(list: HWND) {
 
 /// Renders the wallpaper for the current monitor layout (at start and when monitors change), freeing the old one.
 pub(super) fn reload_wall() {
+    display_wall::reset();
+    WALL_STAMP.set(Some(winrust_common::wallpaper::stamp()));
     let (vx, vy, cw, ch) = virt();
     let old = WALL.replace((wall::load(vx, vy, cw, ch), cw, ch)).0;
     if old != 0 { unsafe { windows_sys::Win32::Graphics::Gdi::DeleteObject(old as _) }; }
@@ -24,14 +26,19 @@ pub(super) fn reload_wall() {
 /// Repaints the desktop when the wallpaper was changed (#188). Without explorer a change is not always announced, so the
 /// desktop's 2 s timer asks too. The first call only remembers what is there.
 pub(super) fn follow_wallpaper(h: HWND) {
+    if display_wall::follow(h) { return; }
     let now = winrust_common::wallpaper::stamp();
     if WALL_STAMP.replace(Some(now.clone())).is_some_and(|old| old != now) {
         winrust_common::wallpaper::bmp(true);
         reload_wall();
-        unsafe { InvalidateRect(h, ptr::null(), 1) };
-        let list = ST.with_borrow(|st| st.list);
-        unsafe { desk_alpha::invalidate_wallpaper(list); InvalidateRect(list, ptr::null(), 1); }
+        repaint_wall(h);
     }
+}
+
+pub(super) fn repaint_wall(h: HWND) {
+    unsafe { InvalidateRect(h, ptr::null(), 1) };
+    let list = ST.with_borrow(|st| st.list);
+    unsafe { desk_alpha::invalidate_wallpaper(list); InvalidateRect(list, ptr::null(), 1); }
 }
 
 /// Where the file manager window was when it last closed: %APPDATA%\rust-explorer\window.txt, `max|normal left top right bottom`

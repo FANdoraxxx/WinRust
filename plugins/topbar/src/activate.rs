@@ -138,7 +138,7 @@ pub(super) unsafe fn open(path: &[u16]) {
     if p.to_lowercase().starts_with("ms-settings:") {
         return winrust_common::settings::open(&p);
     }
-    if let Some(exe) = file_manager::replacement() && let Some(target) = file_manager::target(&p, &exe) {
+    if let Some(exe) = file_manager::replacement().or_else(winrust_common::replacement_file_manager) && let Some(target) = file_manager::target(&p, &exe) {
         target.launch(&exe, false);
         return;
     }
@@ -146,15 +146,17 @@ pub(super) unsafe fn open(path: &[u16]) {
     // associated") and shell:AppsFolder via explorer ("class not registered" when Explorer is not the shell) both fail.
     let aumid = if p.to_lowercase().starts_with(r"shell:appsfolder\") { Some(p[r"shell:appsfolder\".len()..].to_string()) } else { msix_app_id(&p) };
     if winrust_common::settings::standalone() && aumid.as_deref().is_some_and(winrust_common::settings::is_settings_app) {
+        winrust_common::search_home::launched(&p);
         return winrust_common::settings::open("ms-settings:");
     }
     if aumid.is_some_and(|id| activate_app(&id)) {
+        winrust_common::search_home::launched(&p);
         return;
     }
     // A program is a path to Explorer, and Explorer is not the shell on a WinRust machine: `explorer.exe wt.exe` only
     // opens a folder window, so the Win+X "Terminal" item showed the file manager and a task manager never started.
     if winrust_common::launch::is_program(&p) {
-        winrust_common::launch::program(&p);
+        if winrust_common::launch::program(&p) { winrust_common::search_home::launched(&p); }
         return;
     }
     // Everything else through explorer.exe: it hands paths, shortcuts, shell addresses and URIs to the shell with the
@@ -163,6 +165,7 @@ pub(super) unsafe fn open(path: &[u16]) {
     // when started elevated. With an argument and no explorer shell running, explorer.exe hands the target to its COM
     // host and does not become a shell or raise a taskbar.
     if winrust_common::settings::standalone() || Command::new("explorer.exe").arg(&p).spawn().is_err() {
-        ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL);
+        if ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL) as isize <= 32 { return; }
     }
+    winrust_common::search_home::launched(&p);
 }

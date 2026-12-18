@@ -42,6 +42,7 @@ unsafe fn link_path(lnk: &[u16]) -> Option<String> {
 }
 
 pub(super) unsafe fn target(path: &str, installed: &std::path::Path) -> Option<Target> {
+    if windows_explorer(path) || default_rust_link(path, installed) { return Some(Target::Default); }
     if path.to_lowercase().ends_with(".lnk") {
         let lnk = wide(path);
         let direct = link_path(&lnk)?;

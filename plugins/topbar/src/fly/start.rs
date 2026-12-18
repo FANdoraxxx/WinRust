@@ -70,7 +70,10 @@ pub fn touch_keyboard() {
 }
 
 /// The app list starts under the store banner, or in its place (#352).
-pub(super) fn list_y() -> i32 { if crate::opt(crate::Opt::NoStore) != 0 { 66 } else { 128 } }
+pub(super) fn list_y() -> i32 {
+    let y = if crate::opt(crate::Opt::NoStore) != 0 { 66 } else { 128 };
+    if home::active() { y + 42 } else { y }
+}
 
 /// Start's height in logical px: 640, less when that does not fit next to the bar. On 1600x1200 at 175 % (or a bigger
 /// scale) the panel began above the top of the screen and the search field was gone (#474). Never under three rows.
@@ -438,7 +441,9 @@ pub(super) fn filtered() -> Vec<usize> {
     }
     let q = QUERY.with_borrow(|q| q.to_lowercase());
     let mut apps = APPS.lock().unwrap();
-    let res: Vec<usize> = if q.is_empty() {
+    let res: Vec<usize> = if home::active() {
+        home::indices(&mut apps)
+    } else if q.is_empty() {
         let pinned = PINNED.lock().unwrap();
         // nothing typed: what the user pinned (an app that is not a Start menu shortcut joins the list on demand), then the
         // rest, so one pinned app does not hide all the others (#273)

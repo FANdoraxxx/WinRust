@@ -528,6 +528,10 @@ pub(super) unsafe fn paint_menu(dc: HDC, k: Kind, w: i32, f_txt: HFONT, f_small:
                 glow(dc, rc.top * 4096 + rc.left + 1_000_000, lit, *rc, pal().bg, if it.danger { mix(pal().bg, BAD, 0.22) } else { pal().hover }, sc(8));
                 // plain text rows: a window's own icon is the only picture; the current choice gets an accent dot
                 let mut lx = rc.left + sc(14);
+                if let Some(image) = &it.preview {
+                    image.draw(dc, lx, (rc.top + rc.bottom) / 2, sc(54), rc.bottom - rc.top - sc(4));
+                    lx += sc(64);
+                }
                 if !it.icon.is_null() {
                     DrawIconEx(dc, lx, (rc.top + rc.bottom) / 2 - sc(8), it.icon, sc(16), sc(16), 0, null_mut(), DI_NORMAL);
                     lx += sc(26);
@@ -599,7 +603,9 @@ pub(super) unsafe fn paint_start(dc: HDC, k: Kind, w: i32, h: i32, f_txt: HFONT,
         }
         let f = filtered();
         if f.is_empty() {
-            if q.is_empty() {
+            if home::active() && home::MODE.get() == home::CUSTOM {
+                text(dc, t!("Найдите приложение и добавьте правой кнопкой", "Search, then right-click an app to add it", zh: "搜索应用，右键选择「添加到自定义列表」"), r(16, list_y()+12, w-16, list_y()+62), pal().dim, DT_CENTER);
+            } else if q.is_empty() {
                 text(dc, t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有", es: "Todavía no hay nada aquí", de: "Hier ist noch nichts", fr: "Rien pour le moment", tr: "Şimdilik burada bir şey yok", tw: "這裡還沒有任何項目"), r(24, list_y(), w - 24, list_y() + 30), pal().text, DT_LEFT);
                 text(dc, t!("Перетащите приложение или файл на кнопку «Пуск», чтобы добавить", "Drag an app or file onto the Start button to add it", ja: "スタート ボタンにアプリやファイルをドラッグして追加します", pt: "Arraste um app ou arquivo para o botão Iniciar para adicionar", zh: "把应用或文件拖到“开始”按钮即可添加", es: "Arrastra una aplicación o un archivo al botón Inicio para agregarlo", de: "Ziehen Sie eine App oder Datei auf die Start-Schaltfläche, um sie hinzuzufügen", fr: "Faites glisser une application ou un fichier sur le bouton Démarrer pour l’ajouter", tr: "Eklemek için bir uygulamayı veya dosyayı Başlat düğmesine sürükle", tw: "將應用程式或檔案拖曳到「開始」按鈕即可新增"), r(24, list_y() + 30, w - 24, list_y() + 58), pal().dim, DT_LEFT);
                 text(dc, t!("Или найдите приложение и добавьте его из меню по правой кнопке", "Or search an app and right-click it → Add to Start", ja: "またはアプリを検索し、右クリックして「スタートに追加」を選びます", pt: "Ou pesquise um app e use o menu do botão direito → Adicionar ao Iniciar", zh: "或者搜索应用，右键点击 → 添加到开始菜单", es: "O busca una aplicación y haz clic derecho → Agregar a Inicio", de: "Oder suchen Sie eine App und klicken Sie mit der rechten Maustaste darauf → Zu Start hinzufügen", fr: "Ou recherchez une application et faites un clic droit dessus → Ajouter à Démarrer", tr: "Ya da uygulamayı ara ve sağ tıkla → Başlat'a ekle", tw: "或搜尋應用程式並按一下右鍵 → 新增至「開始」"), r(24, list_y() + 58, w - 24, list_y() + 86), pal().dim, DT_LEFT);
@@ -611,6 +617,12 @@ pub(super) unsafe fn paint_start(dc: HDC, k: Kind, w: i32, h: i32, f_txt: HFONT,
         let apps = APPS.lock().unwrap();
         for (rc, a) in &rs {
             match *a {
+                Act::HomeOrder(mode) => {
+                    let current = mode == home::MODE.get();
+                    let bg = if current { mix(pal().bg, pal().accent, 0.16) } else { pal().bg };
+                    g(*a, *rc, bg, mix(bg, pal().text, 0.09), sc(5));
+                    text(dc, home::title(mode), *rc, if current { pal().accent } else { pal().text }, DT_CENTER);
+                }
                 Act::App(i) => {
                     // the list is reloaded on a background thread: an index from a moment ago may be gone
                     let Some(app) = f.get(i).and_then(|&ai| apps.get(ai)) else { continue };

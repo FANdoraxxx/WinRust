@@ -180,6 +180,7 @@ const CLOCK_MIN: i32 = 72; // a short date ("1/1/2026") must not make the block 
 const SYS_GRP: i32 = -11; // hover key of the one pill around wifi + volume + battery (they open the same panel)
 const START_CHANGED: u32 = WM_APP + 22;
 const WIN_START: u32 = WM_APP + 10; // posted by the keyboard hook: Win key pressed alone
+const WIN_SEARCH: u32 = WM_APP + 69;
 const ALT_TAB: u32 = WM_APP + 11; // posted by the keyboard hook: Alt+Tab (wp 1 = Shift held: backwards)
 const ALT_UP: u32 = WM_APP + 12; // posted by the keyboard hook: Alt released while switching (wp 1 = Esc: cancel)
 static SWITCHING: AtomicBool = AtomicBool::new(false); // Alt+Tab switcher open (the hook thread reads it)
@@ -814,6 +815,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp == 5 => bar_step(hwnd),
         START_CHANGED => fs_update(hwnd),
         WIN_START => fly::toggle(fly::Kind::Start),
+        WIN_SEARCH => fly::toggle_search(),
+        run::SYNC_HOTKEY => run::sync_snip_hotkey(hwnd),
+        WM_HOTKEY if wp == run::CLIP_HOTKEY && opt(Opt::NoSnip) == 0 => clip::start(),
         ALT_TAB => alt_tab(wp == 1),
         WIN_NUM => win_num(wp),
         WIN_X => start_menu(),
@@ -980,6 +984,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
         }
         WM_DESTROY => {
+            UnregisterHotKey(hwnd, run::CLIP_HOTKEY as i32);
             lang::stop();
             let mut ab: APPBARDATA = zeroed();
             ab.cbSize = size_of::<APPBARDATA>() as u32;
@@ -1150,6 +1155,7 @@ fn main() {
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
         SetTimer(hwnd, LANG_TIMER, 1500, None); // fallback for mouse/IME changes without a keyboard or focus event
         BAR.store(hwnd as isize, Relaxed);
+        run::sync_snip_hotkey(hwnd);
         hist::init(hwnd);
         island::update(); // the Dynamic Island, when it is switched on
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)

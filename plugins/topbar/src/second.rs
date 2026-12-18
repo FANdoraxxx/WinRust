@@ -163,13 +163,14 @@ pub(crate) unsafe fn restore_work_areas() {
     }
 }
 
-/// (left of the first button, button width) for `n` buttons on a bar `w` wide with `side` kept free at both ends.
-fn row(w: i32, n: i32, gap: i32, max: i32, side: i32, left: bool) -> (i32, i32) {
+/// The clock and visible tray occupy only the right edge. Shift a centered row left
+/// before shrinking its buttons. The Start button is already included in n.
+fn row(w: i32, n: i32, gap: i32, max: i32, right: i32, left: bool) -> (i32, i32) {
     let n = n.max(1);
-    let room = w - 2 * side;
-    let bw = ((room + gap) / n - gap).clamp(max / 3, max);
+    let room = (right - 2 * gap).max(0);
+    let bw = ((room + gap) / n - gap).clamp(1, max);
     let used = n * (bw + gap) - gap;
-    (if left { gap } else { ((w - used) / 2).max(gap) }, bw)
+    (if left { gap } else { ((w - used) / 2).min(right - gap - used).max(gap) }, bw)
 }
 
 /// A button is about 1.5x the icon wide with a hair of air between buttons: tighter than Windows' 8 px padding so the row
@@ -277,17 +278,11 @@ unsafe fn shown(w: HWND) -> Vec<usize> {
     })
 }
 
-unsafe fn geometry(width: i32, n: i32) -> (i32, i32, i32) {
-    let tray = TAPPS.with_borrow(|t| t.len().min(8)) as i32 * sc(TRAY_W); // shortcut: room for 8 kept icons before they meet the buttons
-    let (gap, bw) = if crate::win10::enabled() { (0, sc(48)) } else { (sc(BTN_GAP), sc(BTN_W)) };
-    let (x0, bw) = row(width, n, gap, bw, clock_w() + tray, i18n::style::align_left());
-    (x0, bw, n)
-}
-
-unsafe fn slots(width: i32, list: &[usize]) -> Vec<(i32, i32)> {
-    let gap = if crate::win10::enabled() { 0 } else { sc(BTN_GAP) };
+unsafe fn slots(width: i32, list: &[usize], kept: usize) -> Vec<(i32, i32)> {
+    let right = tray_x(width, kept, 0); // includes the chevron, even on an empty tray
+    let (gap, max) = if crate::win10::enabled() { (0, sc(48)) } else { (sc(BTN_GAP), sc(BTN_W)) };
     if !crate::uncombine() {
-        let (x0, bw, _) = geometry(width, list.len() as i32);
+        let (x0, bw) = row(width, list.len() as i32, gap, max, right, i18n::style::align_left());
         return (0..list.len()).map(|slot| (x0 + slot as i32 * (bw + gap), bw)).collect();
     }
     let own = crate::opt(crate::Opt::OwnMonitor) != 0;
@@ -296,14 +291,12 @@ unsafe fn slots(width: i32, list: &[usize]) -> Vec<(i32, i32)> {
             .map(|&i| i > 0 && btns.get(i).is_some_and(|b| !(own && b.mon == 0) && !b.wins.is_empty()))
             .collect()
     });
-    let tray = TAPPS.with_borrow(|t| t.len().min(8)) as i32 * sc(TRAY_W);
-    let side = clock_w() + tray;
     let labeled_n = labeled.iter().filter(|&&on| on).count() as i32;
     let compact_n = labeled.len() as i32 - labeled_n;
-    let avail = (width - side - 2 * gap).max(1);
-    let (bw, lw) = crate::compute_widths(avail, gap, compact_n, labeled_n, sc(15), sc(44), sc(160), false);
+    let avail = (right - 2 * gap).max(1);
+    let (bw, lw) = crate::compute_widths(avail, gap, compact_n, labeled_n, 1, sc(44), sc(160), false);
     let row_w = compact_n * bw + labeled_n * lw + (labeled.len() as i32 - 1).max(0) * gap;
-    let right_limit = width - side - gap - row_w;
+    let right_limit = right - gap - row_w;
     let mut cur = if i18n::style::align_left() { gap } else { ((width - row_w) / 2).min(right_limit).max(gap) };
     labeled
         .into_iter()
@@ -329,7 +322,7 @@ unsafe fn hit(w: HWND, x: i32) -> i32 {
         return if k == 0 { CHEV } else { TAPP + k as i32 - 1 };
     }
     let list = shown(w);
-    slots(r.right, &list).iter().enumerate().find(|&(_, &(sx, sw))| x >= sx && x < sx + sw).map_or(NONE, |(idx, _)| list[idx] as i32)
+    slots(r.right, &list, n_icons).iter().enumerate().find(|&(_, &(sx, sw))| x >= sx && x < sx + sw).map_or(NONE, |(idx, _)| list[idx] as i32)
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -355,7 +348,8 @@ unsafe fn paint(hwnd: HWND) {
     let hot = if HOT.get().0 == hwnd { HOT.get().1 } else { NONE };
     let fg = GetForegroundWindow();
     let list = shown(hwnd);
-    let slots = slots(cr.right, &list);
+    let kept = icons(hwnd);
+    let slots = slots(cr.right, &list, kept.len());
     BTNS.with_borrow(|btns| {
         for (slot, &i) in list.iter().enumerate() {
             let Some(b) = btns.get(i) else { continue };
@@ -409,7 +403,7 @@ unsafe fn paint(hwnd: HWND) {
                 let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
                 app_mark(dc, RECT { left: x + (bw - pw) / 2, top: bot - sc(4), right: x + (bw + pw) / 2, bottom: bot - sc(1) }, bw, &b.wins, col, act || att, false);
             } else {
-                let isz = icon_px().min(bw - sc(6));
+                let isz = icon_px().min(bw - sc(6)).max(1);
                 task_icon(dc, ic, x + (bw - isz) / 2, mid - isz / 2 - sc(2), isz, att, &b.wins);
                 if !away && !b.wins.is_empty() {
                     let pw = if act { sc(18) } else { sc(6) };
@@ -419,7 +413,6 @@ unsafe fn paint(hwnd: HWND) {
         }
     });
 
-    let kept = icons(hwnd);
     let cell = |k: usize| {
         let left = tray_x(cr.right, kept.len(), k);
         RECT { left, top, right: left + sc(TRAY_W), bottom: bot }
@@ -562,9 +555,26 @@ mod tests {
 
     #[test]
     fn buttons_centered_and_shrinking() {
-        assert_eq!(row(1000, 3, 4, 44, 96, false), (430, 44));
-        assert_eq!(row(1000, 3, 4, 44, 96, true), (4, 44));
-        let (x0, bw) = row(1000, 40, 4, 44, 96, false);
-        assert!(bw < 44 && x0 >= 96 && x0 + 40 * (bw + 4) <= 1000 - 96 + 4);
+        assert_eq!(row(1000, 3, 4, 44, 904, false), (430, 44));
+        assert_eq!(row(1000, 3, 4, 44, 904, true), (4, 44));
+        let (x0, bw) = row(1000, 40, 4, 44, 904, false);
+        assert!(bw < 44 && x0 >= 4 && x0 + 40 * (bw + 4) <= 904);
+        assert_eq!(row(1000, 18, 4, 44, 904, false), (40, 44));
+    }
+
+    #[test]
+    fn portrait_bar_uses_the_whole_left_side_before_shrinking_icons() {
+        // 1080 wide at 125%, 20 slots including Start, no pinned tray icons.
+        let right = 1080 - 120 - 35;
+        assert_eq!(row(1080, 20, 0, 60, right, true), (0, 46));
+        for kept in [0, 1, 4, 8, 10] {
+            let edge = right - 35 * kept;
+            for n in 1..=48 {
+                let (x, bw) = row(1080, n, 0, 60, edge, true);
+                assert_eq!(x, 0);
+                assert!(x + n * bw <= edge);
+                if n * 34 <= edge { assert!(bw >= 34); }
+            }
+        }
     }
 }
