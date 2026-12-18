@@ -15,6 +15,9 @@
 
 ## 独立模式：快捷键
 
+- 播放/暂停、上一首、下一首和停止通过 Windows 媒体会话发送。长按只触发一次；能否切歌取决于播放器是否提供对应操作。
+- 独立桌面启动时检查 Windows 媒体服务。仅当系统报告服务未注册时，才启动同目录的 `WinRustMedia.exe`，让播放器在开始播放时就能注册。它在隔离进程中加载本机微软签名的系统组件，不启动 Explorer、不写注册表，随桌面退出。该兼容路径使用非公开系统接口，仅支持本地 Windows 10 x64 客户端 19041–19045，检查不通过不加载。覆盖模式不接管。
+
 - 单按左或右 Win 松开时切换开始菜单，Win+S 打开搜索。Win+Shift+S 优先于搜索，长按 S 不会重复打开截图层。任务栏设置中关闭截图接管后会同时注销备用系统热键。
 - 本版按键状态按左右修饰键分别维护，不记录输入内容。开始菜单不再依赖合成 Win 松键事件。系统安全桌面和高权限程序仍可能限制快捷键。
 
@@ -58,6 +61,8 @@ PrtSc 默认直接截取整个虚拟桌面。
 
 ```powershell
 cargo build --release --locked -p rs-shell -p topbar -p rust-explorer -p rust-settings
+# 独立媒体兼容组件：Windows 10 SDK、MSVC 头文件、clang++ / llvm-rc / lld-link
+& .\plugins\topbar\media\build.ps1
 cargo clippy --locked -p rs-shell -p topbar -p rust-explorer -p rust-settings -p winrust-common --all-targets -- -D warnings
 $env:WINRUST_STYLE='win10'
 $env:WIN10_PREVIEW_DIR=(Resolve-Path .).Path
@@ -65,7 +70,7 @@ cargo run --locked -p topbar --features theme-preview -- --render-theme
 ```
 
 最后一条仅离屏绘制 Taskbar.png、Start.png 和 Search.png，不启动任务栏。重新编译后需要在本地试用入口
-同步新文件与对应的 SHA-256。覆盖版保留官方 rs-shell 和 reshell，独立版使用本分支编译的四个程序。
+同步新文件与对应的 SHA-256。覆盖版保留官方 rs-shell 和 reshell，独立版另含按需运行的 WinRustMedia.exe。
 
 ## 来源
 

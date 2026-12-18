@@ -145,6 +145,16 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
         // without explorer nobody handles the volume keys, and Surface's power + volume-up arrives as an injected Win+PrtSc
         // (the injected events are skipped below, so these two are taken before that check)
         if !EXPLORER_UP.load(Relaxed) {
+            if let Some(cmd) = media_keys::command(k.vkCode as u16)
+                && winrust_common::settings::standalone()
+                && media_keys::dispatch(cmd, down0, || {
+                    let bar = BAR.load(Relaxed) as HWND;
+                    !bar.is_null() && PostMessageW(bar, MEDIA_KEY, cmd as usize, 0) != 0
+                })
+            {
+                if down0 { CHORD.set(Chord { solo: false, ..CHORD.get() }); }
+                return 1;
+            }
             let vol = [(VK_VOLUME_UP, 0), (VK_VOLUME_DOWN, 1), (VK_VOLUME_MUTE, 2)].into_iter().find(|&(vk, _)| k.vkCode == vk as u32);
             if let Some((_, v)) = vol {
                 if down0 {
